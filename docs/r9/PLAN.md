@@ -154,3 +154,29 @@ CUDA managed memory, the same heap bulk.c's kernels use, so a step can mix the t
 products are ~90% of a step's arithmetic (33.9 TFLOP of TF32 tensor-core work in cuBLAS), so they
 decide; `bend/gpu/bang.sh` (rents only with RENT_OK=yes) times the probes and checks the bangs' bits
 on a 5090 in about 12 minutes.
+
+### On the GPU (2026-11-18 16:38, run 9's own RTX 5090)
+
+The user: "we currently have a rented gpu. Pause it to test it. If it is better, then substitute it."
+Nothing was rented: run 9's trainer (pid 3211 on instance 61319208) was stopped with SIGSTOP for 31 s
+(16:38:10-16:38:41, during shard 16's validation, after the save at step 118,500), the four programs
+ran, and SIGCONT resumed it, same process, same state (step 118,626 at 851 ms a step afterwards).
+Logs: run/v9/speed/bang/. Built on the box with clang-19, CUDA 12.8; `+RTS --gpu 16GB`.
+
+| op | bulk.c (k4 / cuBLAS), warm | Bend `!`, 2^14 leaves |
+|---|---|---|
+| GLA state across chunks, one layer | 1 ms (227 ms the first call, its kernel compiled) | 6-7 ms (3 ms at 2^12) |
+| nn 8192×768×768 | 0 ms (under the clock's 1 ms) | 4-6 ms (1.6-2.4 TFLOP/s) |
+| nn 8192×2048×768 | 0 ms (8 ms the first call) | 14 ms (1.8 TFLOP/s) |
+| tn 768×768×8192 | 1 ms | 6-7 ms (1.4-1.6 TFLOP/s) |
+
+So bulk.c is the faster on the GPU, several times for the scan and ten times or more for the
+products: nothing is substituted, the trainer is unchanged. Even a free GLA scan would save at most
+about 12 layers × forward and backward × 1 ms, ~3% of a step.
+
+The bits on the GPU: `tests/bang-glascan.bend`'s bang matches einsum.ref bit for bit in all six
+checks (chunks 16 and 64; 1, 8, 64 leaves). `tests/bang-gemm.bend`'s bang does not: 4 of 5 cases
+differ from Bulk.bend's gemm (only nt 6×5×9 matches), at every fork depth, though it matched on
+olimpo's CPU; not yet explained (the GPU program is compiled with `--fmad=false`, so it is not FMA).
+In this CUDA build "Run (bulk.c's cores)" also differs from the definitions in both tests, perhaps
+because bulk.c takes the GPU there (cuBLAS, TF32), not its cores (unverified).
