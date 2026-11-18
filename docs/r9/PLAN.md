@@ -180,3 +180,54 @@ differ from Bulk.bend's gemm (only nt 6×5×9 matches), at every fork depth, tho
 olimpo's CPU; not yet explained (the GPU program is compiled with `--fmad=false`, so it is not FMA).
 In this CUDA build "Run (bulk.c's cores)" also differs from the definitions in both tests, perhaps
 because bulk.c takes the GPU there (cuBLAS, TF32), not its cores (unverified).
+
+### Version 2, and what the first run's bits meant (2026-11-18 17:11, the same 5090)
+
+The user: "Fix and try to improve the bend code to be faster than what we have now. When you have a
+good candidate, pause the training and test in the rented gpu." Two pauses of run 9's trainer, the
+same way (SIGSTOP, a trap that SIGCONTs, a 40-minute fallback timer, cleared afterwards): 37 s
+(17:11:13-17:11:50, after step ~120,330) and 4 s (17:13:37-17:13:41, step 120,482); afterwards step
+120,522 at 854 ms a step. Logs: run/v9/speed/bang2/.
+
+**Correction to the bits above.** With a GPU, bulk.c hands every gemm to cuBLAS (`ft_gpu` is
+`io_gpu`, set when the program has a bang and finds a GPU; CUBLAS_COMPUTE_32F_PEDANTIC) and every
+einsum to its NVRTC kernels. The first tests compared the bangs with bulk.c's result, not with the
+definitions, so:
+
+- the matrix product's "4 of 5 cases differ" was cuBLAS differing (its sums take another order).
+  Compared with Bulk.bend's gemm, Bend's `!` product is bit for bit on the 5090 in all 40 checks
+  (8 cases: 8×8, 4×4 and single cells, each narrower tile forced too; 1, 8 and 32 leaves);
+- the GLA scan's "bit for bit" was against bulk.c's GPU kernel, not einsum.ref. Against einsum.ref
+  every bang (blocks and lanes, every depth) and bulk.c's k4 kernel differ on the GPU, first at the
+  same cell (chunk 16: cell 1,048,849 of 1,310,720; chunk 64: 1,638,704 of 1,703,936). The likely
+  cause, read in the emitted C and not yet tested alone: Bend writes F32.exp as `(f32)exp(x)`, which
+  on the host is C's double exp rounded to F32, and in NVRTC's C++ is the float overload, `expf`
+  (CUDA: up to 2 ulps); bulk.c's NVRTC kernels call `expf` too. So on a GPU, Bend's own exp breaks
+  "one semantics on every executor": an upstream matter.
+
+The tests now hold every bang to the definitions; with the argument `gpu` they only print bulk.c's
+comparison (on the CPU they still count it). Mutants of the new paths: 4 of the scan's blocks and 6 of
+the product's 8×8 tiles and rounds, all fail.
+
+**Version 2.** `GlaScan.bend`: a unit is 16 lanes side by side (one decay load and one exp a step for
+the 16, the states kept in registers, the 16 u loads before any store). `Gemm.bend`: 8×8 tiles, q in
+rounds of four (a round's loads go out before its arithmetic), the round written inside the loop's
+def (bend inlines a device function only under 8,192 characters of C: as a def of its own, the round
+went through local memory every time); 254 registers, no spills.
+
+| op, a call | bulk.c on the GPU | Bend `!` v2 (2^14 leaves) | Bend `!` v1 |
+|---|---|---|---|
+| GLA state across chunks, one layer | 0.28 ms alone, 0.36-0.52 ms queued | 1.16 ms | 6.0 ms |
+| nn 8192×768×768 | 0.16-0.18 ms (54-60 TFLOP/s) | 1.6 ms (6.0 TFLOP/s) | 4-6 ms |
+| nn 8192×2048×768 | 0.40 ms (64 TFLOP/s) | 3.5 ms (7.4 TFLOP/s) | 14 ms |
+| tn 768×768×8192 | 0.12-0.14 ms (69-80 TFLOP/s) | 3.4 ms (8×8), 3.05 ms (4×4) | 6-7 ms |
+
+(Over 50 or 20 calls each: the clock counts milliseconds.) Version 2 is 2-5× the first, and bulk.c is
+still 2.5-4× faster on the scan and 9-25× on the products, so nothing is substituted.
+
+**What a `!` costs with no work** (`Bang/probe-cost.bend`, the second pause): 1.30 ms a call for a
+bang with no fork (gpu.one), 1.36, 1.44 and 1.48 ms for a fork tree of 2^10, 2^12 and 2^14 empty
+leaves over a 2^27-cell store (on olimpo's CPU: 0, 0.10, 0.26 and 0.80 ms). That is more than bulk.c
+takes for the whole scan or any of these products: on this runtime no `!` kernel, however fast its
+body, beats bulk.c one op a call. It could only pay if one `!` carried many ops (a layer, a step), or
+if upstream's CUDA lane made a call cheaper.

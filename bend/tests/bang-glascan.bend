@@ -10,11 +10,15 @@ import ../Bang/GlaScan.bend as G
 
 # Bang/GlaScan.bend's `!` kernel (GLA's state across chunks) against the
 # op it replaces, gla.scan.op (Dense/Model.bend): its slices as Bulk.bend's
-# definitions take them (einsum.ref, pure Bend), and the op as the trainer
-# runs it on the CPU (Dense/Run.bend, bulk.c's cores). Every cell of the
-# region the op reads and writes, bit for bit, at fp_tiny's dimensions, two
-# windows, chunks of 16 (eight a window) and 64 (two), and three fork
-# depths (one leaf, 8, 64: the same cells whatever the cut).
+# definitions take them (einsum.ref, pure Bend). Every cell of the region
+# the op reads and writes, bit for bit, at fp_tiny's dimensions (hd 16: one
+# block of 16 lanes a row), two windows, chunks of 16 (eight a window) and
+# 64 (two), three fork depths (one leaf, 8, 64: the same cells whatever the
+# cut), and both units: blocks of 16 lanes and the first version's lanes.
+# The op as the trainer runs it (Dense/Run.bend, bulk.c) is held to the
+# definition too, on the CPU (its cores); with any argument (`gpu`: run
+# with --gpu, where bulk.c's own k4 kernel runs it) that comparison is
+# only printed: the bangs are what this test is about.
 
 def rnd.next(s: U32) -> U32:
   U32.add(U32.mul(s, 1664525), 1013904223)
@@ -80,7 +84,16 @@ def region.hi(+m: L.Dm, +w: L.Wg) -> U32:
 def store(+depth: Nat, +lo: U32, +n: Nat) -> Array<F32>:
   Io.put(rnd(n, 4242), Array.new(F32, depth, 0.0), lo)
 
-def check(+cc: U32, +name: String) -> IO(Bool):
+def note(+gpu: Bool, +name: String, +n: Nat, xs: List<&2, F32>, ys: List<&2, F32>) -> IO(Bool):
+  match gpu:
+    case True{}:
+      do IO<Bool>:
+        ok : Bool <- same(name ++ " (on the GPU: printed, not counted)", n, xs, ys)
+        return True{}
+    case False{}:
+      same(name, n, xs, ys)
+
+def check(+gpu: Bool, +cc: U32, +name: String) -> IO(Bool):
   +c = C.Config.fp_tiny()
   +m = L.Dm.of.cc(c, 2n, cc)
   +ly = L.Lay.of(c, m)
@@ -89,14 +102,27 @@ def check(+cc: U32, +name: String) -> IO(Bool):
   +n = U32.to_nat(U32.sub(region.hi(m, w), lo))
   +dp = L.Lay.depth(ly)
   do IO<Bool>:
+    +rb : List<&2, F32> = snap(n, lo, ref.run(ref.slices(M.gla.scan.op(m, w)), store(dp, lo, n)))
     a : Array<F32> <- R.run([M.gla.scan.op(m, w)], store(dp, lo, n))
-    +ra : List<&2, F32> = snap(n, lo, a)
-    rb : List<&2, F32> = snap(n, lo, ref.run(ref.slices(M.gla.scan.op(m, w)), store(dp, lo, n)))
-    ok0 : Bool <- same(name ++ ": Run (bulk.c's cores) against einsum.ref", n, ra, rb)
-    ok1 : Bool <- same(name ++ ": the bang, 1 leaf", n, snap(n, lo, G.gla.scan.bang(0n, m, w, store(dp, lo, n))), ra)
-    ok2 : Bool <- same(name ++ ": the bang, 8 leaves", n, snap(n, lo, G.gla.scan.bang(3n, m, w, store(dp, lo, n))), ra)
-    ok3 : Bool <- same(name ++ ": the bang, 64 leaves", n, snap(n, lo, G.gla.scan.bang(6n, m, w, store(dp, lo, n))), ra)
-    return Bool.and(Bool.and(ok0, ok1), Bool.and(ok2, ok3))
+    ok0 : Bool <- note(gpu, name ++ ": Run (bulk.c) against einsum.ref", n, snap(n, lo, a), rb)
+    ok1 : Bool <- same(name ++ ": the bang (blocks), 1 leaf", n, snap(n, lo, G.gla.scan.bang(0n, m, w, store(dp, lo, n))), rb)
+    ok2 : Bool <- same(name ++ ": the bang (blocks), 8 leaves", n, snap(n, lo, G.gla.scan.bang(3n, m, w, store(dp, lo, n))), rb)
+    ok3 : Bool <- same(name ++ ": the bang (blocks), 64 leaves", n, snap(n, lo, G.gla.scan.bang(6n, m, w, store(dp, lo, n))), rb)
+    ok4 : Bool <- same(name ++ ": the bang (lanes), 8 leaves", n, snap(n, lo, G.gla.scan.lanes.bang(3n, m, w, store(dp, lo, n))), rb)
+    ok5 : Bool <- same(name ++ ": the bang (lanes), 64 leaves", n, snap(n, lo, G.gla.scan.lanes.bang(6n, m, w, store(dp, lo, n))), rb)
+    return Bool.and(Bool.and(Bool.and(ok0, ok1), Bool.and(ok2, ok3)), Bool.and(ok4, ok5))
+
+# any argument after the program's own name: running on a GPU
+def on.gpu(xs: List<String>) -> Bool:
+  match xs:
+    case Nil{}:
+      False{}
+    case x <> t:
+      match t:
+        case Nil{}:
+          False{}
+        case y <> u:
+          True{}
 
 def verdict.if(ok: Bool) -> IO(Unit):
   match ok:
@@ -107,6 +133,8 @@ def verdict.if(ok: Bool) -> IO(Unit):
 
 def main() -> IO(Unit):
   do IO<Unit>:
-    r1 : Bool <- check(16, "chunk 16")
-    r2 : Bool <- check(64, "chunk 64")
+    args : List<String> <- IO.args()
+    +gpu : Bool = on.gpu(args)
+    r1 : Bool <- check(gpu, 16, "chunk 16")
+    r2 : Bool <- check(gpu, 64, "chunk 64")
     verdict.if(Bool.and(r1, r2))
