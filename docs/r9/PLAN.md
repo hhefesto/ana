@@ -122,3 +122,35 @@ a step once the host overhead is gone; bf16 matters only after that. What would 
 
 Run 9 at this pace: 31,949 steps × ~0.86 s ≈ 7.6 h (about 9 h with validations), ~$5-6 at $0.59-0.67/h, against
 ~28 h and ~$17-19 before. run/v9/run9go.sh's cost check uses PACE=1.0 s.
+
+## 6. The kernels in Bend (2026-11-18)
+
+The user: "Yes, I want it all in bend", "and make it even faster". Bend compiles a `!` call to the GPU
+(CUDA through NVRTC, from the one C file it emits), so the GPU programs that bulk.c holds can be Bend
+definitions. The first two, in `bend/Bang/`:
+
+- `GlaScan.bend`: GLA's state across chunks (gla.scan.op, a Seq), a lane per state cell, a flat loop
+  over the chunks. `tests/bang-glascan.bend`: every cell bit for bit against the Seq's slices as
+  einsum.ref takes them and as Dense/Run.bend runs them (bulk.c's cores), chunks 16 and 64, 1, 8 and 64
+  leaves; two mutants fail it.
+- `Gemm.bend`: the matrix product, 4×4 tiles in registers (single cells when m or n is not a multiple
+  of 4), the definition's F32 steps. `tests/bang-gemm.bend`: every cell bit for bit against Bulk.bend's
+  gemm and against bulk.c's cores, both transposes, batches, α, β, 1, 8 and 32 leaves; three mutants
+  fail it.
+
+On olimpo's CPU (16 threads, no GPU), `Bang/probe-*.bend` at run 9's shapes:
+
+| op | bulk.c (CPU) | Bend `!` (CPU pool) |
+|---|---|---|
+| GLA state across chunks, 786,432 lanes × 31 | 1,376 ms (31 einsums, one thread each) | 27 ms |
+| nn 8192×768×768 | 23-25 ms (AVX2) | 102-107 ms |
+| nn 8192×2048×768 | 49-54 ms | 341-352 ms |
+| tn 768×768×8192 | 76-78 ms | 325-346 ms |
+
+On the GPU nothing is measured yet. What Bend 2.0.39's runtime gives a bang (bend2/comp.ts): one
+persistent grid of 128 × 2^CUBE_LOG lanes, CUBE_LOG at most 7, so 16,384 lanes on any card (a 5090
+holds 348,160 resident threads); scalar F32 (no tensor cores; `fp contract(off)`, so no FMA either);
+CUDA managed memory, the same heap bulk.c's kernels use, so a step can mix the two op by op. The
+products are ~90% of a step's arithmetic (33.9 TFLOP of TF32 tensor-core work in cuBLAS), so they
+decide; `bend/gpu/bang.sh` (rents only with RENT_OK=yes) times the probes and checks the bangs' bits
+on a 5090 in about 12 minutes.
