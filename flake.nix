@@ -131,6 +131,8 @@
           # the census of a training step's programs (bend/Perf.bend, 2026-11-18):
           # every op's outputs, reduced points, inputs, cells and launches
           bend-perf = bendBinary pkgs "bend-perf" "Perf.bend";
+          # one step's programs compiled into kernel programs, counted (KernPerf.bend)
+          kern-perf = bendBinary pkgs "kern-perf" "KernPerf.bend";
           # master's `evaluate CKPT CORPUS` (CKPT, CORPUS, EVAL_WINDOWS)
           bend-evaluate = bendBinary pkgs "bend-evaluate" "Evaluate.bend";
           # the corpus tools (deploy/plan-corpus.sh drives them), each
@@ -468,6 +470,21 @@
             chmod -R u+w src
             bend src/tests/seq.bend -o seq
             ./seq +RTS --threads 4 -RTS
+            touch $out
+          '';
+          # kernel programs (bend/Dense/Kern.bend, 2026-11-28) against the
+          # programs they come from, bit for bit: maps that fuse, maps that
+          # must not, and a small model's whole step (zero, forward,
+          # backward, update) with Muon and with AdamW, every cell of the
+          # store (tests/kern.bend decides); Kern.bend's laws by --verdict
+          bend-kern = pkgs.runCommand "bend-kern" { nativeBuildInputs = [ (bendVerdictFor pkgs) ]; } ''
+            export HOME=$TMPDIR
+            cp -r ${bendSrc}/bend src
+            chmod -R u+w src
+            bend src/Dense/Kern.bend --verdict | tee verdict.out
+            grep -qx 'ALL PROOFS CHECK' verdict.out
+            bend src/tests/kern.bend -o kern
+            ./kern +RTS --threads 4 -RTS
             touch $out
           '';
           # Bradley's category as a distance, measured on the code (Spec/Distance.bend

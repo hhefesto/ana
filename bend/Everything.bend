@@ -65,3 +65,4 @@ import ./Agent/Episode.bend as AEpisode
 import ./Spec/Derivative.bend as SDerivative
 import ./Spec/Session.bend as SSession
 import ./Spec/Lanes.bend as SLanes
+import ./Dense/Kern.bend as DKern
