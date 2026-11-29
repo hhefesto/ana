@@ -26,11 +26,14 @@ import ../CorpusV2/Steps.bend as St
 #                    (bend/tests/dense-identity.sh wrote it; 2026-10-15: unwired,
 #                    `bend-ops dense-identity` writes it)
 #   bulk-cpu SRC     the CPU bulk ops' outputs byte for byte: SRC/gpu/GemmConf
-#                    and EinsumConf on the JS lane (Bulk.bend's definitions),
-#                    BEND_FT=loop on 1 thread and the default on 8;
+#                    and EinsumConf on the JS lane (Bulk.bend's definitions)
+#                    against BEND_FT=loop on 1 thread the same F32s (`same-f32`),
+#                    BEND_FT=loop and the default on 8 the same bytes;
 #                    SRC/tests/bulk-cpu as the definitions (`ref`), on
 #                    BEND_FT=loop, BEND_FT=c and 1, 8 and 16 threads
 #   same A B         the files A and B byte for byte (cmp's verdict)
+#   same-f32 A B     the files A and B byte for byte but their numbers, which
+#                    must read to the same F32 (the nearest, ties to even)
 #
 # A number a program prints is read as awk read it: the decimal to the
 # nearest double (CorpusV2/Steps.bend's StF, exact), compared as doubles.
@@ -411,6 +414,280 @@ def chk.same(+a: String, +b: String) -> IO(ChkLaw):
     cs : ChkCs <- chk.cs.go(U32.to_nat(10000), ChkCs{ChkSd{fa, Nil{}, False{}}, ChkSd{fb, Nil{}, False{}}, 0n, True{}, True{}})
     chk.cs.fin(a ++ " and " ++ b ++ " are the same bytes", cs)
 
+# F32 values -------------------------------------------------------------------
+#
+# The JS lane and the C build print an F32 each in its own way: at an exact
+# halfway decimal (GemmConf's big-tn-ld, -521/256 = -2.03515625, since
+# e7c8bac) JS writes -2.0351563 and C -2.0351562, and both read back as that
+# F32.  So the JS lane against the C build compares numbers as F32 values (the
+# user, 2026-11-29: "Have the check compare the F32 values, so strings that
+# read back to the same bits count as equal"): a run of number bytes on each
+# side is the same text, or both read to the same F32, the decimal rounded to
+# the nearest (ties to even) exactly, with St.StF's bignums as St.st.f.read
+# rounds to a double; every other byte must be the same.  A number outside the
+# normal F32s (subnormal, too large) or not a number reads to nothing: it must
+# be the same text.
+
+# a byte of a number: a digit, a sign, a point or an exponent
+def chk.numch(+c: U32) -> Bool:
+  Bool.or(Bool.and(U32.is_ge(c, 48), U32.is_le(c, 57)), Bool.or(U32.is_eq(c, 45), Bool.or(U32.is_eq(c, 43),
+    Bool.or(U32.is_eq(c, 46), Bool.or(U32.is_eq(c, 101), U32.is_eq(c, 69))))))
+
+def chk.numch.head(+xs: List<&2, U32>) -> Bool:
+  match xs:
+    case Nil{}:
+      False{}
+    case +h <> t:
+      chk.numch(h)
+
+# the leading number bytes and the rest
+def chk.numrun.go(xs: List<&2, U32>, at: Bool) -> St.StJs:
+  match xs at:
+    case h <> +t True{}:
+      St.st.js.put(h, chk.numrun.go(t, chk.numch.head(t)))
+    case r _:
+      St.StJs{Nil{}, r}
+
+def chk.numrun(+xs: List<&2, U32>) -> St.StJs:
+  chk.numrun.go(xs, chk.numch.head(xs))
+
+def chk.bit.head(xs: List<&2, U32>) -> U32:
+  match xs:
+    case Nil{}:
+      0
+    case h <> t:
+      h
+
+# bit i of a bignum (least significant first)
+def chk.bit.at(xs: List<&2, U32>, +i: Nat) -> U32:
+  chk.bit.head(List.drop(&2, U32, xs, i))
+
+# a mantissa m (24 bits) and exponent e (m * 2^(e - bias)) is a normal F32:
+# its top bit, at e - bias + 23, from -126 to 127
+def chk.f32.normal(+x: St.StF, zero: Bool) -> Maybe<&2, St.StF>:
+  match zero:
+    case True{}:
+      Some{x}
+    case False{}:
+      +top = Nat.add(St.st.f.e(x), 23n)
+      Bool.pick(Maybe<&2, St.StF>, Bool.and(Nat.is_le(Nat.sub(St.st.f.bias(), 126n), top), Nat.is_le(top, Nat.add(St.st.f.bias(), 127n))), Some{x}, None{})
+
+# St.st.f.round.q to 24 bits: q has at least 26, the bit under the 24 kept
+# decides, the rest and the remainder break a tie, a tie goes to the even
+# mantissa
+def chk.f32.round.q(neg: Bool, +q: List<&2, U32>, exact: Bool, +e: Nat, +s: Nat, zero: Bool) -> Maybe<&2, St.StF>:
+  match zero:
+    case True{}:
+      Some{St.StF{neg, Nil{}, St.st.f.bias()}}
+    case False{}:
+      +x = Nat.sub(S.len(q), 24n)
+      +mant = List.drop(&2, U32, q, x)
+      +top = chk.bit.at(q, Nat.sub(x, 1n))
+      +below = Bool.and(St.st.bn.is.zero(List.take(&2, U32, q, Nat.sub(x, 1n))), exact)
+      +up = Bool.and(U32.is_eq(top, 1), Bool.or(Bool.not(below), U32.is_eq(chk.bit.head(mant), 1)))
+      +m2 = St.st.bn.norm(Bool.pick(List<&2, U32>, up, St.st.bn.add(mant, [1]), mant))
+      +over = Nat.is_eq(S.len(m2), 25n)
+      chk.f32.normal(St.StF{neg, Bool.pick(List<&2, U32>, over, List.drop(&2, U32, m2, 1n), m2), Nat.sub(Nat.add(Nat.add(e, x), St.st.b2n(over)), s)}, False{})
+
+# the F32 nearest num / den * 2^(e - bias), ties to even (den not zero), when
+# it is a normal F32 or zero: St.st.f.round's quotient, to at least 26 bits
+def chk.f32.round(neg: Bool, +num: List<&2, U32>, +den: List<&2, U32>, +e: Nat) -> Maybe<&2, St.StF>:
+  +n = St.st.bn.norm(num)
+  +d = St.st.bn.norm(den)
+  +s = Nat.sub(Nat.add(26n, S.len(d)), S.len(n))
+  +qr = St.st.bn.divmod(St.st.bn.shl(n, s), d)
+  chk.f32.round.q(neg, St.st.bn.norm(St.st.bn.fst(qr)), St.st.bn.is.zero(St.st.bn.snd(qr)), e, s, St.st.bn.is.zero(n))
+
+# St.st.f.make, to an F32
+def chk.f32.make(+neg: Bool, +d1: List<&2, U32>, +d2: List<&2, U32>, ex: St.StEx) -> Maybe<&2, St.StF>:
+  match ex:
+    case St.StEx{ok, +en, +ds}:
+      +any = Nat.is_ne(Nat.add(S.len(d1), S.len(d2)), 0n)
+      +e = St.st.dec.nat(ds)
+      +fr = S.len(d2)
+      +p = Bool.pick(Nat, en, 0n, e)
+      +q = Bool.pick(Nat, en, Nat.add(e, fr), fr)
+      +dm = St.st.bn.dec(List.append(&2, U32, d1, d2), Nil{})
+      +v = Bool.pick(Maybe<&2, St.StF>, Nat.is_le(q, p), chk.f32.round(neg, St.st.bn.mul(dm, St.st.bn.pow10(Nat.sub(p, q))), [1], St.st.f.bias()),
+        chk.f32.round(neg, dm, St.st.bn.pow10(Nat.sub(q, p)), St.st.f.bias()))
+      Bool.pick(Maybe<&2, St.StF>, Bool.and(ok, any), v, None{})
+
+def chk.f32.read.int(+neg: Bool, a: St.StJs) -> Maybe<&2, St.StF>:
+  match a:
+    case St.StJs{+d1, +r1}:
+      +b = St.st.f.frac.of(r1, S.head.is(r1, 46))
+      +r2 = St.st.js.rest(b)
+      chk.f32.make(neg, d1, St.st.js.tok(b), St.st.f.exp.of(r2, Bool.or(S.head.is(r2, 101), S.head.is(r2, 69))))
+
+# a decimal (a sign, digits with a point, an exponent) to the nearest F32,
+# ties to even, when that is a normal F32 or zero
+def chk.f32.read(+t: List<&2, U32>) -> Maybe<&2, St.StF>:
+  +neg = S.head.is(t, 45)
+  chk.f32.read.int(neg, St.st.span(Bool.pick(List<&2, U32>, Bool.or(neg, S.head.is(t, 43)), List.drop(&2, U32, t, 1n), t)))
+
+# the same F32: the sign (-0 is not 0), the exponent and the mantissa
+def chk.f32.same(+x: St.StF, +y: St.StF) -> Bool:
+  Bool.and(Bool.not(Bool.xor(St.st.f.neg(x), St.st.f.neg(y))),
+    Bool.and(Nat.is_eq(St.st.f.e(x), St.st.f.e(y)), Cmp.is_eq(St.st.bn.cmp(St.st.f.m(x), St.st.f.m(y)))))
+
+def chk.f32.both(a: Maybe<&2, St.StF>, b: Maybe<&2, St.StF>) -> Bool:
+  match a b:
+    case Some{x} Some{y}:
+      chk.f32.same(x, y)
+    case _ _:
+      False{}
+
+# two runs of number bytes: the same text, or else the same F32 (read only
+# when the texts differ)
+def chk.num.eq.if(+ta: List<&2, U32>, +tb: List<&2, U32>, same: Bool) -> Bool:
+  match same:
+    case True{}:
+      True{}
+    case False{}:
+      chk.f32.both(chk.f32.read(ta), chk.f32.read(tb))
+
+# the walk: what is left of each side, the bytes of a agreed, whether to go
+# on, whether all agreed, and the two numbers that differed (empty when
+# another byte did, or a side ended)
+type ChkFw is Data:
+  ChkFw{xs: List<&2, U32>, ys: List<&2, U32>, off: Nat, more: Bool, same: Bool, ta: List<&2, U32>, tb: List<&2, U32>}
+
+def chk.fw.tok(+ta: List<&2, U32>, +tb: List<&2, U32>, ra: List<&2, U32>, rb: List<&2, U32>, +off: Nat, eq: Bool) -> ChkFw:
+  match eq:
+    case True{}:
+      ChkFw{ra, rb, Nat.add(off, S.len(ta)), True{}, True{}, Nil{}, Nil{}}
+    case False{}:
+      ChkFw{Nil{}, Nil{}, off, False{}, False{}, ta, tb}
+
+def chk.fw.num(a: St.StJs, b: St.StJs, +off: Nat) -> ChkFw:
+  match a b:
+    case St.StJs{+ta, ra} St.StJs{+tb, rb}:
+      chk.fw.tok(ta, tb, ra, rb, off, chk.num.eq.if(ta, tb, S.eq(ta, tb)))
+
+def chk.fw.byte(xs: List<&2, U32>, ys: List<&2, U32>, +off: Nat, eq: Bool) -> ChkFw:
+  match eq:
+    case True{}:
+      ChkFw{List.tail(&2, U32, xs), List.tail(&2, U32, ys), Nat.add(off, 1n), True{}, True{}, Nil{}, Nil{}}
+    case False{}:
+      ChkFw{Nil{}, Nil{}, off, False{}, False{}, Nil{}, Nil{}}
+
+# both sides go on: two numbers, or else one byte each
+def chk.fw.both(+xs: List<&2, U32>, +ys: List<&2, U32>, +off: Nat, num: Bool) -> ChkFw:
+  match num:
+    case True{}:
+      chk.fw.num(chk.numrun(xs), chk.numrun(ys), off)
+    case False{}:
+      chk.fw.byte(xs, ys, off, chk.heq(xs, ys))
+
+def chk.fw.at(+xs: List<&2, U32>, +ys: List<&2, U32>, +off: Nat, ea: Bool, eb: Bool) -> ChkFw:
+  match ea eb:
+    case True{} True{}:
+      ChkFw{Nil{}, Nil{}, off, False{}, True{}, Nil{}, Nil{}}
+    case False{} False{}:
+      chk.fw.both(xs, ys, off, Bool.and(chk.numch.head(xs), chk.numch.head(ys)))
+    case _ _:
+      ChkFw{Nil{}, Nil{}, off, False{}, False{}, Nil{}, Nil{}}
+
+# one step: both sides ended, or a byte or a number each
+def chk.fw.step(+xs: List<&2, U32>, +ys: List<&2, U32>, +off: Nat) -> ChkFw:
+  chk.fw.at(xs, ys, off, chk.nil(xs), chk.nil(ys))
+
+# every step takes at least one byte of a: a's length plus one is fuel enough
+def chk.fw.go(fuel: Nat, w: ChkFw) -> ChkFw:
+  match fuel w:
+    case 1n+p ChkFw{+xs, +ys, +off, True{}, s, ta, tb}:
+      chk.fw.go(p, chk.fw.step(xs, ys, off))
+    case _ ChkFw{xs, ys, off, False{}, s, ta, tb}:
+      ChkFw{xs, ys, off, False{}, s, ta, tb}
+    case 0n ChkFw{xs, ys, off, True{}, s, ta, tb}:
+      ChkFw{xs, ys, off, False{}, False{}, ta, tb}
+
+def chk.fw.toks(+ta: List<&2, U32>, +tb: List<&2, U32>) -> String:
+  Bool.pick(String, Bool.and(chk.nil(ta), chk.nil(tb)), "", ": `" ++ S.str(ta) ++ "` against `" ++ S.str(tb) ++ "`")
+
+def chk.fw.law(+what: String, w: ChkFw) -> ChkLaw:
+  match w:
+    case ChkFw{xs, ys, +off, more, +s, +ta, +tb}:
+      ChkLaw{s, what ++ Bool.pick(String, s, "", " (they part at byte offset " ++ Nat.show(off) ++ chk.fw.toks(ta, tb) ++ ")")}
+
+# a list's length by a tail call (List.length is not one: on the JS lane,
+# `bend FILE`, its stack ends near 50,000 bytes)
+def chk.count(xs: List<&2, U32>, +n: Nat) -> Nat:
+  match xs:
+    case Nil{}:
+      n
+    case h <> t:
+      chk.count(t, 1n+n)
+
+def chk.fw.read(+what: String, ma: Maybe<&2, List<&2, U32>>, mb: Maybe<&2, List<&2, U32>>) -> ChkLaw:
+  match ma mb:
+    case Some{+xs} Some{ys}:
+      chk.fw.law(what, chk.fw.go(chk.count(xs, 1n), ChkFw{xs, ys, 0n, True{}, True{}, Nil{}, Nil{}}))
+    case _ _:
+      ChkLaw{False{}, what ++ " (a file cannot be read)"}
+
+# a whole file, as Sys.slurp reads it but for List.length (see chk.count): the
+# handle, the bytes so far reversed, and whether to read on
+type ChkSl is Type:
+  ChkSl{f: File, acc: List<&2, U32>, more: Bool}
+
+def chk.sl.res(g: File, x: Result<&1, &1, U32 & String, List<&2, U32>>, acc: List<&2, U32>) -> IO(ChkSl):
+  match x:
+    case Fail{(c, m)}:
+      do IO<ChkSl>:
+        File.close(g)
+        IO.die(ChkSl, 1, "a read failed: " ++ m)
+    case Done{+xs}:
+      IO.pure(ChkSl, ChkSl{g, List.reverse.go(&2, U32, xs, acc), Bool.not(chk.nil(xs))})
+
+def chk.sl.got(acc: List<&2, U32>, r: File & Result<&1, &1, U32 & String, List<&2, U32>>) -> IO(ChkSl):
+  (g, x) = r
+  chk.sl.res(g, x, acc)
+
+def chk.sl.step(s: ChkSl) -> IO(ChkSl):
+  match s:
+    case ChkSl{f, acc, m}:
+      do IO<ChkSl>:
+        r : File & Result<&1, &1, U32 & String, List<&2, U32>> <- File.read_bytes(f, chk.chunk())
+        chk.sl.got(acc, r)
+
+# every step reads a chunk (or ends): a file's size is a U32
+def chk.sl.go(fuel: Nat, s: ChkSl) -> IO(List<&2, U32>):
+  match fuel s:
+    case 1n+p ChkSl{f, acc, True{}}:
+      IO.bind(ChkSl, List<&2, U32>, chk.sl.step(ChkSl{f, acc, True{}}), chk.sl.go(p))
+    case _ ChkSl{f, acc, False{}}:
+      do IO<List<&2, U32>>:
+        File.close(f)
+        return List.reverse(&2, U32, acc)
+    case 0n ChkSl{f, acc, True{}}:
+      do IO<List<&2, U32>>:
+        File.close(f)
+        IO.die(List<&2, U32>, 1, "a file past the 4 GiB a whole read allows")
+
+def chk.sl.opened(r: Result<&1, &1, U32 & String, File>) -> IO(Maybe<&2, List<&2, U32>>):
+  match r:
+    case Fail{e}:
+      IO.pure(Maybe<&2, List<&2, U32>>, None{})
+    case Done{f}:
+      do IO<Maybe<&2, List<&2, U32>>>:
+        xs : List<&2, U32> <- chk.sl.go(4097n, ChkSl{f, Nil{}, True{}})
+        return Some{xs}
+
+# a whole file: None when it cannot be opened
+def chk.slurp(path: String) -> IO(Maybe<&2, List<&2, U32>>):
+  do IO<Maybe<&2, List<&2, U32>>>:
+    r : Result<&1, &1, U32 & String, File> <- File.open(path, "r")
+    chk.sl.opened(r)
+
+# do the files a and b hold the same bytes, a number either side prints the
+# same F32
+def chk.same.f32(+a: String, +b: String) -> IO(ChkLaw):
+  do IO<ChkLaw>:
+    ma : Maybe<&2, List<&2, U32>> <- chk.slurp(a)
+    mb : Maybe<&2, List<&2, U32>> <- chk.slurp(b)
+    return chk.fw.read(a ++ " and " ++ b ++ " are the same bytes, their numbers the same F32s", ma, mb)
+
 # suite ------------------------------------------------------------------------
 #
 # What a unit test must print (its stdout; it must exit 0 too):
@@ -780,8 +1057,9 @@ def chk.build(+file: String, +exe: String) -> IO(Unit):
     chk.must("bend " ++ file ++ " -o " ++ exe, r)
 
 # a conformance program (gemm, einsum): its JS lane on Bulk.bend's
-# definitions (`ref`), its C build of BulkIo.bend's effects on the reference
-# loops and on the fast kernels, the same bytes
+# definitions (`ref`) and its C build of BulkIo.bend's effects on the
+# reference loops the same F32s (each prints them its own way: chk.same.f32),
+# the reference loops and the fast kernels the same bytes
 def chk.conf(+src: String, +name: String) -> IO(List<&2, ChkLaw>):
   +file = src ++ "/gpu/" ++ name ++ ".bend"
   +exe = "./" ++ name ++ ".bin"
@@ -789,7 +1067,7 @@ def chk.conf(+src: String, +name: String) -> IO(List<&2, ChkLaw>):
     chk.to("bend " ++ file ++ " ref", name ++ ".js", [], "bend", [file, "ref"])
     chk.build(file, exe)
     chk.to(name ++ " BEND_FT=loop", name ++ ".loop", ["BEND_FT=loop"], exe, ["+RTS", "--gpu", "off", "--threads", "1", "-RTS"])
-    a : ChkLaw <- chk.same(name ++ ".js", name ++ ".loop")
+    a : ChkLaw <- chk.same.f32(name ++ ".js", name ++ ".loop")
     chk.to(name ++ " on 8 threads", name ++ ".fast", [], exe, ["+RTS", "--gpu", "off", "--threads", "8", "-RTS"])
     b : ChkLaw <- chk.same(name ++ ".loop", name ++ ".fast")
     return [a, b]
@@ -841,16 +1119,26 @@ def chk.same.cmd(xs: List<String>) -> IO(Unit):
     case _:
       IO.die(Unit, 2, "usage: Checks.bend same A B")
 
+# same-f32 A B: the two files, a number either prints the same F32
+def chk.same.f32.cmd(xs: List<String>) -> IO(Unit):
+  match xs:
+    case +a <> +b <> Nil{}:
+      do IO<Unit>:
+        l : ChkLaw <- chk.same.f32(a, b)
+        chk.verdict("same-f32", [l])
+    case _:
+      IO.die(Unit, 2, "usage: Checks.bend same-f32 A B")
+
 # Main -------------------------------------------------------------------------
 
 def chk.usage() -> IO(Unit):
-  IO.die(Unit, 2, "usage: bend Checks.bend suite | train-run TRAINER CORPUS | dense-run TRAINER CORPUS FROZEN GOLDENS | bulk-cpu SRC | same A B")
+  IO.die(Unit, 2, "usage: bend Checks.bend suite | train-run TRAINER CORPUS | dense-run TRAINER CORPUS FROZEN GOLDENS | bulk-cpu SRC | same A B | same-f32 A B")
 
 # the subcommand's number (a match cannot scrutinize a computed value)
 def chk.code(+c: String) -> Nat:
   Bool.pick(Nat, String.eq(c, "suite"), 1n, Bool.pick(Nat, String.eq(c, "train-run"), 2n,
     Bool.pick(Nat, String.eq(c, "dense-run"), 3n, Bool.pick(Nat, String.eq(c, "bulk-cpu"), 4n,
-    Bool.pick(Nat, String.eq(c, "same"), 5n, 0n)))))
+    Bool.pick(Nat, String.eq(c, "same"), 5n, Bool.pick(Nat, String.eq(c, "same-f32"), 6n, 0n))))))
 
 def chk.cmd(k: Nat, xs: List<String>) -> IO(Unit):
   match k:
@@ -864,6 +1152,8 @@ def chk.cmd(k: Nat, xs: List<String>) -> IO(Unit):
       chk.bulk.cpu(xs)
     case 5n:
       chk.same.cmd(xs)
+    case 6n:
+      chk.same.f32.cmd(xs)
     case _:
       chk.usage()
 
