@@ -336,3 +336,52 @@ Where that leaves twice as fast (≤ 439 ms on this box): 826 ms now. Left, by s
 (~450 ms → ~230; the user's call), the recomputation (162 ms; needs the room a fused attention frees), the t×t
 passes of the 3 softmax layers (~100 ms of einsums and 25 of products; a fused attention), GLA's chunk einsums
 (~35 ms). Without BF16 that is ~0.55-0.6 s at best, 1.5x; with it, about 2x.
+
+## 9. BF16 operands, and where they pay (2026-11-29)
+
+The user, 11-28, on "may I use BF16 products": "You decide, seems like the answer should be yes". So
+`BEND_GEMM_NUMERICS=bf16in` (bend/effs/bulk.c): a product's meaning becomes Bulk.bend's gemm of bf16(A) and
+bf16(B) (each F32 rounded to the nearest BF16, ties to even, a NaN kept a NaN), sums and C in F32; the operands'
+views are rounded into a packed scratch copy on the stream before cuBLAS, so the store and the master weights stay
+F32. `gpu/GemmConf.bend` now really runs on the GPU (it had no bang, so `--gpu` was ignored and every case ran
+on the loop) and has two tensor-core-sized cases; `speed.sh conf` checks every case under fp32, tf32 and bf16in
+against the loop.
+
+Two rented RTX 5090s (logs run/v9/speed/s9, driver s9/go9.sh): vast 63127471 (Taiwan) 23:51:47-00:02:24, 10.6
+minutes, never left "loading" (the image was not on the host; nothing measured; go9.sh now gives a box 4 minutes),
+and vast 63128565 (Vietnam, $0.60/h) 00:03:50-00:12:24, 8.6 minutes. **34.7 minutes of the hour so far.**
+
+Conformance on the GPU: all 15 cases under each numerics, worst bf16in error 2.3e-3 of the tolerance's 3.2e-2.
+
+| Trainer | ms a step | |
+|---|---|---|
+| vanilla | 867 | this box |
+| today's, tf32 | 800 | 1.08x |
+| today's, bf16in on every product | **758** | 1.14x; losses agree with tf32's to 2e-4 over 14 steps |
+
+Much less than the ~200 ms §8 hoped for. Step 2 of the profile, product by product against s8's (tf32): the big
+products did halve (8192x4096x768: 55 → 30 ms a step, 8192x2304x768: 31 → 19, 1024x32768x768: 35 → 25), but the
+attention's P·V (2048x64x2048 x4) doubled, 35 → 72 ms: its A is the t×t map, 16.8M floats copied for a product
+whose time is its memory, not its multiplies. So now a product rounds its operands only where the multiplies
+dominate, flops per float touched 2mnk / (mk + kn + mn) ≥ 512 (BEND_BF16_MIN; 0 rounds every product, the
+conformance's setting), and the others run as under tf32; and the copy kernel does a row a block instead of a 64-bit
+division a cell. Built (clang, NVRTC compiles the kernel for sm_120), the CPU conformance unchanged; **not yet
+measured on a GPU** (expected ~720 ms).
+
+Where the step goes now (bf16in, step 2, 754 ms of op time): products 428 (the t×t ones 92), einsums 326 (the t×t
+ones 72). The GPU is busy throughout: nvidia-smi's steady samples are SM 94-100% (the 55% speed.sh printed averages
+in the start and the end), so the step is kernel time, not gaps between launches; the einsums run at about the
+memory's speed.
+
+Twice as fast is ≤ 433 ms on this box. Left, by size:
+
+- the attention's t×t passes, ~128 ms (einsums 72, products 56 under tf32): a fused attention (one kernel per
+  query block, the softmax online, nothing t×t stored) would take ~15-25 and free 804M floats of store;
+- the recomputation (§8, 162 ms under tf32): a GLA layer's workspace costs about as much to copy back as to
+  recompute (both are memory), so only the products' outputs are worth keeping, and the store's room (2^31 floats:
+  the runtime's array classes stop at 31) holds a few layers' worth; ~30-50 ms with the room a fused attention frees;
+- the other einsums, 254 ms at the memory's speed: only fewer passes help (a fusing of maps into their consumers,
+  where the intermediate is dead).
+
+With selective BF16, a fused attention and the products kept: ~720 → ~570 ms, 1.5x. Twice needs ~140 ms more, about
+half the remaining einsums' passes fused away.

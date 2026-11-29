@@ -85,6 +85,8 @@ static struct {
   void*     h;
   CUstream  st;
   int      compute;
+  int      bf16in; // BEND_GEMM_NUMERICS=bf16in: the operands rounded to BF16
+  double   bf16min; // BEND_BF16_MIN: where (ft_bf16_pays)
   FtGemmEx gemm;
   int      prof;
   u64      calls, loops, ecalls;
@@ -132,7 +134,9 @@ static void ft_report(void) {
 
 // cuBLAS by dlopen: a build needs no cuBLAS headers, and a box without the
 // library runs the loop. BEND_CUBLAS names the library;
-// BEND_GEMM_NUMERICS is fp32 (the default), tf32 or bf16; BEND_GEMM=loop
+// BEND_GEMM_NUMERICS is fp32 (the default), tf32, bf16 (cuBLAS's F32 operands,
+// its own internal format) or bf16in (the operands rounded to BF16 and
+// stored so, below: ft_bf16_pack); BEND_GEMM=loop
 // keeps every call on the loop (the oracle); BEND_PROFILE=1 sums the calls
 // at exit, 2 also prints each one.
 static bool ft_open(void) {
@@ -146,9 +150,13 @@ static bool ft_open(void) {
   }
   const char* nm = getenv("BEND_GEMM_NUMERICS");
   FT.compute = nm == NULL || strcmp(nm, "fp32") == 0 ? 69
-    : strcmp(nm, "tf32") == 0 ? 77 : strcmp(nm, "bf16") == 0 ? 75 : 0;
+    : strcmp(nm, "tf32") == 0 ? 77 : strcmp(nm, "bf16") == 0 ? 75
+    : strcmp(nm, "bf16in") == 0 ? 68 : 0;
+  FT.bf16in = nm != NULL && strcmp(nm, "bf16in") == 0;
+  const char* bm = getenv("BEND_BF16_MIN");
+  FT.bf16min = bm != NULL ? strtod(bm, NULL) : 512.0;
   if (FT.compute == 0) {
-    err_fail("BEND_GEMM_NUMERICS must be fp32, tf32 or bf16");
+    err_fail("BEND_GEMM_NUMERICS must be fp32, tf32, bf16 or bf16in");
   }
   const char* so[] = { getenv("BEND_CUBLAS"), "libcublas.so",
     "libcublas.so.13", "libcublas.so.12", "libcublas.so.11" };
@@ -208,6 +216,113 @@ static bool ft_fits(Term a, u64 rows, u64 cols, u64 o, u64 ld, u64 s,
   u64 top = o + (nb - 1) * s + (rows - 1) * ld + (cols - 1);
   return ld >= cols && ld <= 0x7FFFFFFF && top < (1ull << blk_cls(a))
     && top < (1ull << 32);
+}
+
+// BF16 operands (BEND_GEMM_NUMERICS=bf16in; 2026-11-28, the user, asked
+// whether the products' inputs may be BF16: "You decide, seems like the
+// answer should be yes"). A gemm's meaning becomes Bulk.bend's gemm of
+// bf16(A) and bf16(B), bf16 rounding an F32 to its nearest BF16 (ties to
+// even, a NaN kept a NaN), with the sums and C in F32, in cuBLAS's order.
+// Each operand's stored view is rounded into a packed scratch copy
+// (FT_BF[0] for A, FT_BF[1] for B: leading dimension its columns, batch
+// stride its rows times columns), on the stream before the product, so
+// the store stays F32 and the master weights with it.
+//
+// Not every product gains (s9, 2026-11-29, one RTX 5090: the step 800 ms
+// under tf32, 758 under BF16 operands everywhere): the copy reads A and B
+// and writes half as much again, so a product whose time is its memory,
+// not its multiplies, only gets the copy added (the attention's P·V,
+// 2048x64x2048 x4: 35 ms a step to 72). So under bf16in a product rounds
+// its operands only when its multiplies dominate: flops per float it
+// touches, 2mnk / (mk + kn + mn), at least BEND_BF16_MIN (512 by default;
+// 0, every product: the conformance's setting); the others run as under
+// tf32. One row of one matrix a block (no 64-bit division a cell).
+static const char* FT_BF16_SRC =
+"extern \"C\" __global__ void bf16(const unsigned* __restrict__ x,\n"
+"  unsigned short* __restrict__ y, unsigned rows, unsigned cols,\n"
+"  unsigned ld, unsigned long long s, unsigned nrow) {\n"
+"  for (unsigned row = blockIdx.x; row < nrow; row += gridDim.x) {\n"
+"    unsigned b = row / rows, r = row % rows;\n"
+"    const unsigned* xr = x + b * s + (unsigned long long)r * ld;\n"
+"    unsigned short* yr = y + (unsigned long long)row * cols;\n"
+"    for (unsigned c = threadIdx.x; c < cols; c += blockDim.x) {\n"
+"      unsigned u = xr[c];\n"
+"      yr[c] = (u & 0x7fffffffu) > 0x7f800000u\n"
+"        ? (unsigned short)((u >> 16) | 0x40u)\n"
+"        : (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);\n"
+"    }\n"
+"  }\n"
+"}\n";
+static CUfunction  FT_BF16_F;
+static CUdeviceptr FT_BF[2];
+static u64         FT_BF_N[2];
+
+// operand j's stored view (rows x cols, leading dimension ld, batch
+// stride s, nb matrices) at p, rounded into FT_BF[j]; with FT.mu held
+static bool ft_bf16_pack(u32 j, void* p, u32 rows, u32 cols, u32 ld, u32 s,
+  u32 nb) {
+  if (FT_BF16_F == NULL) {
+    FT_DIRTY += 1;
+    int cc[2] = { 0, 0 };
+    cuDeviceGetAttribute(cc, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+      gpu_dev);
+    cuDeviceGetAttribute(cc + 1, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+      gpu_dev);
+    char arch[40];
+    snprintf(arch, sizeof arch, "--gpu-architecture=sm_%d", cc[0] * 10 + cc[1]);
+    const char*  opts[] = { arch, "-std=c++14" };
+    nvrtcProgram prog;
+    CUmodule     mod = NULL;
+    size_t       bl  = 0;
+    char*        bin = NULL;
+    if (nvrtcCreateProgram(&prog, FT_BF16_SRC, "bf16.cu", 0, NULL, NULL)
+        != NVRTC_SUCCESS
+      || nvrtcCompileProgram(prog, 2, opts) != NVRTC_SUCCESS
+      || nvrtcGetCUBINSize(prog, &bl) != NVRTC_SUCCESS
+      || (bin = malloc(bl)) == NULL
+      || nvrtcGetCUBIN(prog, bin) != NVRTC_SUCCESS
+      || cuModuleLoadData(&mod, bin) != CUDA_SUCCESS
+      || cuModuleGetFunction(&FT_BF16_F, mod, "bf16") != CUDA_SUCCESS) {
+      err_fail("gemm: cannot build the bf16 kernel");
+    }
+    free(bin);
+    nvrtcDestroyProgram(&prog);
+  }
+  u64 n = (u64)rows * cols * nb;
+  if (n > FT_BF_N[j]) {
+    // grown: a graph captured with the old copy is never replayed
+    FT_DIRTY    += 1;
+    FT_PART_GEN += 1;
+    if (FT_BF[j] != 0) {
+      cuStreamSynchronize(FT.st);
+      cuMemFree(FT_BF[j]);
+      FT_BF[j]   = 0;
+      FT_BF_N[j] = 0;
+    }
+    u64 want = n + n / 4;
+    if (cuMemAlloc(&FT_BF[j], want * 2) != CUDA_SUCCESS) {
+      err_fail("gemm: cannot allocate the bf16 operands");
+    }
+    FT_BF_N[j] = want;
+  }
+  if ((u64)rows * nb > 0xFFFFFFFFull) {
+    return false;
+  }
+  CUdeviceptr x    = (CUdeviceptr)(uintptr_t)p;
+  u64         s64  = s;
+  u32         nrow = rows * nb;
+  u32         bd   = cols >= 256 ? 256 : (cols + 31) / 32 * 32;
+  void* args[] = { &x, &FT_BF[j], &rows, &cols, &ld, &s64, &nrow };
+  return cuLaunchKernel(FT_BF16_F, nrow > (1u << 20) ? (1u << 20) : nrow,
+    1, 1, bd, 1, 1, 0, FT.st, args, NULL) == CUDA_SUCCESS;
+}
+
+// whether the operands' copy pays (above): flops per float touched at least
+// FT.bf16min
+static bool ft_bf16_pays(u32 m, u32 n, u32 k) {
+  double fl = 2.0 * m * n * k;
+  double fs = (double)m * k + (double)k * n + (double)m * n;
+  return fl >= FT.bf16min * fs;
 }
 
 #endif
@@ -817,12 +932,34 @@ OUTLINE Term ft_gemm(Env e, u64 ta, u64 tb, u64 m, u64 n, u64 k, u64 nb,
   }
   if (fast) {
     DEV u64* H = e.mem;
+    void*     pa  = (void*)ft_cell(H, a, (u32)ao);
+    void*     pb  = (void*)ft_cell(H, b, (u32)bo);
+    int       ty  = 0; // CUDA_R_32F
+    int       la  = (int)(u32)lda, lb = (int)(u32)ldb;
+    long long sa_ = (long long)(u32)sa, sb_ = (long long)(u32)sb;
+    int       cmp = FT.compute;
+    if (FT.bf16in && !ft_bf16_pays(m_, n_, k_)) {
+      cmp = 77; // CUBLAS_COMPUTE_32F_FAST_TF32, F32 operands
+    } else if (FT.bf16in) {
+      u32 ar = ta_ ? k_ : m_, ac = ta_ ? m_ : k_;
+      u32 br = tb_ ? n_ : k_, bc = tb_ ? k_ : n_;
+      if (!ft_bf16_pack(0, pa, ar, ac, (u32)lda, (u32)sa, nb_)
+        || !ft_bf16_pack(1, pb, br, bc, (u32)ldb, (u32)sb, nb_)) {
+        err_fail("device fault");
+      }
+      pa  = (void*)(uintptr_t)FT_BF[0];
+      pb  = (void*)(uintptr_t)FT_BF[1];
+      ty  = 14; // CUDA_R_16BF
+      la  = (int)ac;
+      lb  = (int)bc;
+      sa_ = (long long)ar * ac;
+      sb_ = (long long)br * bc;
+    }
     // row-major C = op(A)·op(B) is column-major Cᵀ = op(B)ᵀ·op(A)ᵀ
     int st = FT.gemm(FT.h, (int)tb_, (int)ta_, (int)n_, (int)m_, (int)k_,
-      &al, (void*)ft_cell(H, b, (u32)bo), 0, (int)(u32)ldb,
-      (long long)(u32)sb, (void*)ft_cell(H, a, (u32)ao), 0, (int)(u32)lda,
-      (long long)(u32)sa, &be, (void*)ft_cell(H, c, (u32)co), 0,
-      (int)(u32)ldc, (long long)(u32)sc, (int)nb_, FT.compute, -1);
+      &al, pb, ty, lb, sb_, pa, ty, la, sa_, &be,
+      (void*)ft_cell(H, c, (u32)co), 0, (int)(u32)ldc, (long long)(u32)sc,
+      (int)nb_, cmp, -1);
     if (st != 0 || !ft_done()) {
       fprintf(stderr, "bend: cuBLAS gemm failed (status %d)\n", st);
       err_fail("device fault");

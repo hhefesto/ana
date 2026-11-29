@@ -13,6 +13,10 @@
 #   speed.sh build [NAME ...]   the binaries (traind-old traind-new dense-new), in parallel
 #   speed.sh gate               tests/dense.bend on the GPU: the dense program's
 #                               gradients (GPU) against the tree trainer's (CPU), 1e-5
+#   speed.sh conf               gpu/GemmConf.bend (conf.c) under each BEND_GEMM_NUMERICS
+#                               against the loop: per case max |gpu - loop| / max(1, max |loop|),
+#                               within fp32 1e-5, tf32 4e-3, bf16in 3.2e-2 (8x tf32: 3 bits fewer;
+#                               BEND_BF16_MIN=0: every product's operands rounded, not only where it pays)
 #   speed.sh time NAME BIN N [VAR=VALUE ...]
 #                               N steps of run 9's setting from fresh parameters
 #                               (the plan's first windows), log NAME.log, dmon NAME.dmon;
@@ -51,6 +55,24 @@ case "${1:-}" in
     awk '/gradient max/ { r = $(NF); gsub(/[()]/, "", r); k++; if (r + 0 > 1e-5) { print "gradient differs: " $0; bad = 1 } }
          END { if (k != 4) { print "expected 4 gradient checks (3 plain, 1 masked), got " k; bad = 1 } exit bad }' gate.log \
       && echo "gate: PASS" || echo "gate: FAIL" ;;
+  conf)
+    BEND_GEMM=loop ./conf +RTS --gpu 4GB -RTS > conf.loop.txt 2> conf.loop.err || { echo "conf: the loop failed"; exit 1; }
+    ok=1
+    for nm in fp32 tf32 bf16in; do
+      BEND_BF16_MIN=0 BEND_GEMM_NUMERICS=$nm BEND_PROFILE=2 ./conf +RTS --gpu 4GB -RTS > conf.$nm.txt 2> conf.$nm.prof || ok=0
+      tol=$(case $nm in fp32) echo 1e-5 ;; tf32) echo 4e-3 ;; *) echo 3.2e-2 ;; esac)
+      echo "$nm: $(grep -c '^bend profile: gemm cublas' conf.$nm.prof) gemms on cuBLAS, $(grep -c '^bend profile: gemm loop' conf.$nm.prof) on the loop"
+      paste -d'\n' conf.loop.txt conf.$nm.txt | awk -v tol=$tol -v nm=$nm '
+        NR % 2 == 1 { name = $1; gsub(/[\[\],]/, " "); n = split($0, L, " "); next }
+        { gsub(/[\[\],]/, " "); m = split($0, G, " "); mx = 1; e = 0
+          if (m != n || G[1] != name) { printf "%-6s %-11s MISS (lines differ)\n", nm, name; bad = 1; next }
+          for (i = 2; i <= n; i++) { d = G[i] - L[i]; if (d < 0) d = -d; if (d > e) e = d
+            v = L[i] < 0 ? -L[i] : L[i]; if (v > mx) mx = v }
+          r = e / mx; if (r > tol) bad = 1
+          printf "%-6s %-11s max err %.3g %s\n", nm, name, r, (r > tol ? "MISS" : "ok") }
+        END { exit bad }' || ok=0
+    done
+    [ $ok = 1 ] && echo "conf: PASS" || echo "conf: FAIL" ;;
   time)
     name=$2 bin=$3 n=$4; shift 4
     nvidia-smi dmon -s pucm -d 2 > $name.dmon 2>&1 &

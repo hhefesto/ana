@@ -1,5 +1,6 @@
 import Base
 import ../BulkIo.bend as BI
+import ../Dense/Run.bend as R
 
 # gemm conformance. Each case prints every entry of its C; the meaning is
 # Bulk.bend's gemm. Three runs compare:
@@ -8,6 +9,10 @@ import ../BulkIo.bend as BI
 #   BulkIo.bk.gemm): must print the same;
 #   a CUDA build runs cuBLAS where the views fit: equal within the numerics'
 #   tolerance (bend/gpu/g0.sh compared; unwired 2026-10-14, G0 done).
+# Since 2026-11-28 (BF16 operands, BEND_GEMM_NUMERICS=bf16in) main starts
+# with R.gpu.on(): upstream's runtime reaches the GPU only in a program
+# with a bang, so from 2026-10-22 until then a CUDA build of this file ran
+# every case on the loop. bend/gpu/speed.sh conf compares the numerics.
 # The cases cover both transposes, offsets, padded leading dimensions,
 # batch strides, alpha/beta (beta 0 over NaN-free garbage), and views that
 # wrap past the array's end or overlap, which must stay on the loop.
@@ -47,6 +52,7 @@ def run.case(
 
 def main() -> IO(Unit):
   do IO<Unit>:
+    R.gpu.on()
     +by : Bool <- BI.ref()
     run.case(by, "nn", 0, 0, 5, 7, 9, 1, 1.0, 0, 9, 0, 0, 7, 0, 0.0, 0, 7, 0, 6n, 6n, 6n, 1)
     run.case(by, "tn", 1, 0, 5, 7, 9, 1, 1.0, 0, 5, 0, 0, 7, 0, 0.0, 0, 7, 0, 6n, 6n, 6n, 2)
@@ -61,3 +67,7 @@ def main() -> IO(Unit):
     run.case(by, "overlap-c", 0, 0, 4, 4, 4, 2, 1.0, 0, 4, 16, 0, 4, 16, 1.0, 0, 4, 2, 6n, 6n, 5n, 11)
     run.case(by, "ld-short", 0, 0, 4, 4, 4, 1, 1.0, 0, 2, 0, 0, 4, 0, 0.0, 0, 4, 0, 5n, 5n, 4n, 12)
     run.case(by, "beta-only", 0, 0, 4, 4, 0, 1, 1.0, 0, 4, 0, 0, 4, 0, 3.0, 0, 4, 0, 4n, 4n, 4n, 13)
+    # tensor-core sizes (2026-11-28): batched with a transposed B, and a
+    # transposed A over padded leading dimensions with offsets and beta
+    run.case(by, "big-nt", 0, 1, 64, 96, 128, 2, 1.0, 0, 128, 8192, 0, 128, 12288, 0.0, 0, 96, 6144, 14n, 15n, 14n, 14)
+    run.case(by, "big-tn-ld", 1, 0, 128, 64, 96, 1, 1.0, 5, 130, 0, 3, 70, 0, 0.5, 0, 64, 0, 14n, 13n, 13n, 15)
