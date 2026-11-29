@@ -385,3 +385,32 @@ Twice as fast is ≤ 433 ms on this box. Left, by size:
 
 With selective BF16, a fused attention and the products kept: ~720 → ~570 ms, 1.5x. Twice needs ~140 ms more, about
 half the remaining einsums' passes fused away.
+
+## 10. Selective BF16 on a GPU; causal blocks tried and dropped (2026-11-29)
+
+Two changes on one box: §9's selective BF16, and the softmax layers' t×t maps in causal blocks (Dense/Model.bend:
+the query rows in 4 blocks, block qb's products and einsums stopping at column (qb+1)·t/4, 5/8 of the t×t work; the
+meaning unchanged, the bits not, since the products' sums over t' and the backward's over t change length; a
+context-256 case added to tests/dense.bend held its gradient to the tree trainer's within 5.7e-7 relative, and a
+mutant of its causal condition failed it at 0.15). Rented RTX 5090s (the user, 00:46: "You can add 30 mins to the 60
+min cap (90 total). Set a fail safe to destroy automatically in case you run into a limit usage"; every driver's
+watchdog is that fail-safe, a process of its own that destroys the box at its limit): vast 63131730 (Denmark)
+00:36:46-00:47:20, 10.6 minutes, the trainers stalled before their first step (one core at 100%, the GPU idle;
+destroyed by hand), and vast 63132814 (Denmark, the same host on another port, $0.57/h) 00:48:21-00:55:50, 7.5
+minutes. **52.8 minutes of the 90 so far.** Logs run/v9/speed/s10, driver s10/go10.sh.
+
+The conformance: all 15 cases under each numerics, the new copy kernel's errors equal to s9's.
+
+| Trainer | ms a step | |
+|---|---|---|
+| vanilla | 795 | this box (867 on s9's) |
+| causal blocks, tf32 | 733 | 1.08x |
+| selective BF16, unblocked | **650** | **1.22x** |
+| selective BF16, causal blocks | 649 | 1.22x; losses within 1e-4 of the unblocked's over 14 steps |
+
+The blocks save nothing: the t×t work drops by 3/8 but comes as 4 times the products (4,224 instead of 1,056 a
+step, 512-row ones at a fraction of the big ones' rate) and more einsums and zero pieces. So they are not kept
+(Dense/Model.bend and tests/dense.bend as before). Selective BF16 is: 1.22x over vanilla on the same box.
+
+Twice as fast is ≤ 398 ms on this box; the trainer is at 650. Left, as §9 has it: a fused attention (the t×t maps
+never stored), the recomputation, fewer passes of the remaining einsums.

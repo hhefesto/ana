@@ -80,7 +80,7 @@ case "${1:-}" in
     env $run9 "$@" TRAIN_STEPS=$n stdbuf -oL ./$bin +RTS --gpu $MEM -RTS > $name.log 2>&1
     kill $dm
     steady $name.log
-    grep -v "^#" $name.dmon | awk '$5 > 0 { n++; sm += $5; mem += $6; w += $2 } END { if (n) printf "%s: SM %.0f%%, memory %.0f%%, %.0f W over %d samples\n", FILENAME, sm/n, mem/n, w/n, n }' FILENAME=$name.dmon ;;
+    grep -v "^#" $name.dmon | awk '$5 > 50 { n++; sm += $5; mem += $6; w += $2 } END { if (n) printf "%s: SM %.0f%%, memory %.0f%%, %.0f W over %d samples\n", FILENAME, sm/n, mem/n, w/n, n }' FILENAME=$name.dmon ;;
   prof)
     bin=$2 n=$3; shift 3
     env $run9 "$@" TRAIN_STEPS=$n BEND_PROFILE=2 stdbuf -oL ./$bin +RTS --gpu $MEM -RTS > prof.log 2>&1
