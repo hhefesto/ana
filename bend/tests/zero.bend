@@ -20,7 +20,8 @@ import ../Dense/Io.bend as Io
 # backward), the backward three ways:
 #
 #   whole     the backward as it was until 2026-11-28, one zero from x0 to
-#             the scalars at its start
+#             the scalars at its start, and its replays whole (until
+#             2026-11-29: Step.bend's bwd.replays)
 #   trimmed   Step.bend's backward now (bwd.tz: the workspace and the logit
 #             rows left to the zeros of each layer and each head chunk)
 #   deferred  Zero.defer of the trimmed one
@@ -71,7 +72,7 @@ def model.store(+c: C.Config, +ly: L.Lay, +m: L.Dm) -> Array<F32>:
 
 # the backward as it was: one zero from x0 to the scalars, then the rest
 def bwd.whole(+m: L.Dm, +ly: L.Lay, +seed: F32) -> List<&2, P.Op>:
-  S.tz(ly, L.Lay.x0(ly), U32.add(L.Lay.sc(ly), 16)) <> List.drop(&2, P.Op, S.bwd(m, ly, seed), 3n)
+  S.tz(ly, L.Lay.x0(ly), U32.add(L.Lay.sc(ly), 16)) <> List.drop(&2, P.Op, S.bwd.replays(m, ly, seed), 3n)
 
 def two(+m: L.Dm, +ly: L.Lay, +b: List<&2, P.Op>) -> List<&2, P.Op>:
   S.cat([S.zero.grads(ly), S.fwd(m, ly), b, S.fwd(m, ly), b])
@@ -91,6 +92,13 @@ def counts(+name: String, +ops: List<&2, P.Op>) -> String:
 #   overlap  a zero, then a product adding into two matrices that overlap
 #            (never flipped: the second adds onto the first)
 #   strided, long: strided with a zero of 2^21 cells (big.store)
+#   side by side (2026-11-29): a zero, then a product adding into two
+#            matrices of 2 columns side by side, rows of 4 (one interval:
+#            flipped to overwrite)
+#   head-major: a zero, then a map adding into 8 cells through strides
+#            [1, 2] over [2, 4] (dense in another order: flipped)
+#   overlapping: a zero, then a map writing cells 104..106 through strides
+#            [1, 1] over [2, 2] (not dense: 107 must still be zeroed)
 def small.store() -> Array<F32>:
   P.run([P.fill(64, 100, 7.0), P.fill(8, 300, 1.5), P.fill(8, 310, 2.0)], Array.new(F32, 12n, 0.0))
 
@@ -99,6 +107,7 @@ def small.mm(+nb: U32, +sc: U32) -> P.Op:
 
 def small(+name: String, +ops: List<&2, P.Op>) -> IO(Bool):
   do IO<Bool>:
+    IO.print(counts(name ++ ", deferred", Z.defer(ops)))
     x : Array<F32> <- R.run(ops, small.store())
     y : Array<F32> <- R.run(Z.defer(ops), small.store())
     same(name, 4096n, snap(4096n, x), snap(4096n, y))
@@ -121,7 +130,10 @@ def smalls() -> IO(Bool):
     c : Bool <- small("apart", [P.zero(64, 100), small.mm(2, 10)])
     d : Bool <- small("overlap", [P.zero(64, 100), small.mm(2, 2)])
     e : Bool <- big("strided, long", [P.zero(2097152, 1024), P.ein(B.Es{[8], 0, 0, 0, P.view(1024, [2]), Nil{}, X.k(1.0)}, False{})])
-    return Bool.and(Bool.and(Bool.and(a, b), Bool.and(c, d)), e)
+    f : Bool <- small("side by side", [P.zero(64, 100), P.Mm{0, 0, 2, 2, 1, 2, 1.0, 300, 1, 2, 310, 2, 2, 1.0, 104, 4, 2}])
+    g : Bool <- small("head-major", [P.zero(64, 100), P.ein(B.Es{[2, 4], 0, 0, 1, P.view(104, [1, 2]), [P.view(300, [1, 0])], X.x(0)}, False{})])
+    h : Bool <- small("overlapping", [P.zero(64, 100), P.ein(B.Es{[2, 2], 0, 0, 0, P.view(104, [1, 1]), Nil{}, X.k(1.0)}, False{})])
+    return Bool.and(Bool.and(Bool.and(Bool.and(a, b), Bool.and(c, d)), e), Bool.and(f, Bool.and(g, h)))
 
 def verdict(ok: Bool) -> IO(Unit):
   match ok:
@@ -139,7 +151,7 @@ def compare(+n: Nat, +xs: List<&2, F32>, ys: List<&2, F32>, zs: List<&2, F32>) -
 
 def main() -> IO(Unit):
   +c = cfg()
-  +m = L.Dm.of.cc(c, 2n, 16)
+  +m = L.Dm.rows(L.Dm.of.cc(c, 2n, 16), 32)
   +ly = L.Lay.of(c, m)
   +n = Nat.pow(2n, L.Lay.depth(ly))
   +whole = bwd.whole(m, ly, 0.5)

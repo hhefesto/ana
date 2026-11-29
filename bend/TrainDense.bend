@@ -485,7 +485,7 @@ def micro.check(+batch: Nat, +mb: Nat) -> IO(Unit):
 # then rewritten by its live cells (Dense/Live.bend; tests/live.bend: every
 # cell the trainer reads afterwards bit for bit)
 def bwd.of(+m: L.Dm, +ly: L.Lay, +seed: F32) -> List<&2, P.Op>:
-  Lv.opt(S.fwd(m, ly), L.Lay.g(ly), L.Lay.tin(ly), L.Lay.x0(ly), L.Lay.m(ly), Zr.defer(S.bwd(m, ly, seed)))
+  Lv.opt(S.fwd(m, ly), L.Lay.g(ly), L.Lay.tin(ly), L.Lay.x0(ly), L.Lay.ws(ly), L.Lay.sc(ly), L.Lay.m(ly), L.Dm.v(m), Zr.defer(S.bwd(m, ly, seed)))
 
 def run(+c: C.Config, +tok: Tr.Tok, +text: List<&2, U32>, +hp: Hp, +muon: Bool, +mu: F32, +wd: F32, +clip: F32,
         +steps: Nat, +out: String, +evals: Nat, +chunk: Nat) -> IO(Unit):

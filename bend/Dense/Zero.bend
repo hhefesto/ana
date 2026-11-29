@@ -47,8 +47,9 @@ import ./Kern.bend as K
 #
 # The regions are boxes: a view's cells from its offset to the farthest it
 # reaches (all of the store when it reads through an index), a product's
-# matrices likewise; an output is dense when its cells are one interval in
-# row-major order (then exactly those cells are written).
+# matrices likewise; an output is dense when its cells are one interval
+# (then exactly those cells are written): in row-major order, or since
+# 2026-11-29 in any (ein.out's dense.any, mm.out's matrices side by side).
 
 # Intervals -----------------------------------------------------------------
 
@@ -159,11 +160,94 @@ def ein.out.fin(r: Bool & U32, d: Bool, +off: U32) -> Bool & Iv:
   (ok, w) = r
   (Bool.and(ok, d), Iv{off, w})
 
+# Dense in any order (2026-11-29): the cells are one interval too when the
+# kept indices (not reduced, more than one point), taken by stride, each
+# stride by the product of the sizes before them (a mixed radix: a
+# head-major view, or a product's heads side by side, writes every cell of
+# its interval once, in another order than its loop's). An axis: a kept
+# index's size and stride.
+type Ax is Data:
+  Ax{n: U32, s: U32}
+
+def kept.if(sk: Bool, +n: U32, +s: U32, rest: List<&2, Ax>) -> List<&2, Ax>:
+  match sk:
+    case True{}:
+      rest
+    case False{}:
+      Ax{n, s} <> rest
+
+def kept(ns: List<&2, U32>, st: List<&2, U32>, +red: U32) -> List<&2, Ax>:
+  match ns st:
+    case Nil{} _:
+      Nil{}
+    case +n <> nt Nil{}:
+      kept.if(skip(red, n), n, 0, kept(nt, Nil{}, U32.shr(red)))
+    case +n <> nt s <> stt:
+      kept.if(skip(red, n), n, s, kept(nt, stt, U32.shr(red)))
+
+# the axis striding by w taken out of the list: (found, its size, the
+# others); r is the take of the list's tail
+type Tk is Data:
+  Tk{ok: Bool, n: U32, rest: List<&2, Ax>}
+
+def Tk.cons(x: Ax, r: Tk) -> Tk:
+  match r:
+    case Tk{ok, n, rest}:
+      Tk{ok, n, x <> rest}
+
+def take.if(hit: Bool, +n: U32, +s: U32, t: List<&2, Ax>, r: Tk) -> Tk:
+  match hit:
+    case True{}:
+      Tk{True{}, n, t}
+    case False{}:
+      Tk.cons(Ax{n, s}, r)
+
+def take.ax(x: Ax, t: List<&2, Ax>, r: Tk, +w: U32) -> Tk:
+  match x:
+    case Ax{+n, +s}:
+      take.if(U32.is_eq(s, w), n, s, t, r)
+
+def take(xs: List<&2, Ax>, +w: U32) -> Tk:
+  match xs:
+    case Nil{}:
+      Tk{False{}, 1, Nil{}}
+    case x <> +t:
+      take.ax(x, t, take(t, w), w)
+
+def nil(xs: List<&2, Ax>) -> Bool:
+  match xs:
+    case Nil{}:
+      True{}
+    case _ <> _:
+      False{}
+
+# (dense, the cells' count)
+type Dn is Data:
+  Dn{ok: Bool, w: U32}
+
+# r the last take (its axis found, its size, the axes left), w the cells of
+# the axes taken before it; fuel: one an index
+def span(fuel: Nat, r: Tk, +w: U32) -> Dn:
+  match fuel r:
+    case 0n Tk{ok, +n, rest}:
+      Dn{Bool.and(ok, nil(rest)), U32.mul(w, n)}
+    case 1n+p Tk{+ok, +n, +rest}:
+      +w2 = U32.mul(w, n)
+      Bool.pick(Dn, Bool.or(Bool.not(ok), nil(rest)), Dn{Bool.and(ok, nil(rest)), w2}, span(p, take(rest, w2), w2))
+
+def Dn.pair(r: Dn) -> Bool & U32:
+  match r:
+    case Dn{ok, w}:
+      (ok, w)
+
+def dense.any(ns: List<&2, U32>, st: List<&2, U32>, +red: U32) -> Bool & U32:
+  Dn.pair(span(6n, Tk{True{}, 1, kept(ns, st, red)}, 1))
+
 # an einsum's output: (dense, its cells)
 def ein.out(+ns: List<&2, U32>, +red: U32, v: B.View) -> Bool & Iv:
   match v:
     case B.View{off, st, ix}:
-      ein.out.fin(dense(ns, st, red), K.direct.ix(ix), off)
+      ein.out.fin(dense.any(ns, st, red), K.direct.ix(ix), off)
 
 # op(X)'s cells (r × c, stored transposed when t is not 0), first to last
 def mat.ext(+t: U32, +r: U32, +c: U32, +ld: U32) -> U32:
@@ -181,13 +265,25 @@ def mats(n: Nat, +o: U32, +w: U32, +s: U32) -> List<&2, Iv>:
     case 1n+p:
       Iv{o, w} <> mats(p, U32.add(o, s), w, s)
 
-# a product's C: exact when its rows lie end to end, as one interval when
-# its matrices do too, else (up to 64 of them, apart) an interval each
-def mm.out(+m: U32, +n: U32, +nb: U32, +co: U32, +ldc: U32, +sc: U32) -> Bool & List<&2, Iv>:
+def mm.out.rows(+m: U32, +n: U32, +nb: U32, +co: U32, +ldc: U32, +sc: U32) -> Bool & List<&2, Iv>:
   +w = U32.mul(m, n)
   +flat = Bool.or(U32.is_eq(nb, 1), U32.is_eq(sc, w))
   (Bool.and(Bool.or(U32.is_eq(m, 1), U32.is_eq(ldc, n)), Bool.or(flat, Bool.and(U32.is_le(nb, 64), U32.is_le(w, sc)))),
    Bool.pick(List<&2, Iv>, flat, [Iv{co, U32.mul(w, nb)}], mats(U32.to_nat(U32.min(nb, 64)), co, w, sc)))
+
+def mm.out.if(side: Bool, +m: U32, +n: U32, +nb: U32, +co: U32, +ldc: U32, +sc: U32) -> Bool & List<&2, Iv>:
+  match side:
+    case True{}:
+      (True{}, [Iv{co, U32.mul(m, ldc)}])
+    case False{}:
+      mm.out.rows(m, n, nb, co, ldc, sc)
+
+# a product's C: exact when its rows lie end to end, as one interval when
+# its matrices do too, else (up to 64 of them, apart) an interval each; or
+# (2026-11-29) when its matrices lie side by side, n columns each, nb of
+# them filling rows of ldc = nb·n (a window's heads): m rows, one interval
+def mm.out(+m: U32, +n: U32, +nb: U32, +co: U32, +ldc: U32, +sc: U32) -> Bool & List<&2, Iv>:
+  mm.out.if(Bool.and(U32.is_lt(1, nb), Bool.and(U32.is_eq(sc, n), U32.is_eq(U32.mul(nb, n), ldc))), m, n, nb, co, ldc, sc)
 
 # The rewrite ----------------------------------------------------------------
 #

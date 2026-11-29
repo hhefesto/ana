@@ -25,11 +25,16 @@ import ./Zero.bend as Z
 # input) fail it. The trainer built with it wrote the same checkpoint, byte
 # for byte, as without it after four CPU steps (small4-v3, 2026-11-29).
 #
-# In the trainer, dead drops almost nothing (2 of tests/live.bend's 364
-# ops, whatever the live set): views through an index may read any cell,
-# so the walk keeps everything before the last one. const and inline do the
-# work: in fp100m's backward (4 windows a micro-batch) 1,431 ops become
-# 1,397, the softmax layers' t×t passes most of what goes.
+# Until 2026-11-29 dead dropped almost nothing in the trainer: views
+# through an index may read any cell, so the walk kept everything before
+# the last one (the embedding's scatter). Now the walk bounds the data's
+# index views by the vocabulary, and the forward's scratch (the workspace's
+# and the head's values) is dead at the end too; with Step.bend's replays
+# leaving out what they would only write again, dead drops the replays of
+# each layer's down projection. const and inline do the rest: in fp100m's
+# backward (4 windows a micro-batch) 1,431 ops became 1,397 on 11-29 (the
+# softmax layers' t×t passes most of what went), and with that day's later
+# changes 1,179.
 #
 # Three laws, each about cells nothing reads afterwards:
 #
@@ -201,6 +206,75 @@ def fx(op: P.Op) -> Fx:
     case P.Seq{es, k, rev, c, spec, sl, g}:
       seq.fx(es)
 
+# The data's index views (2026-11-29) ------------------------------------------
+#
+# Every index view of the trainer indexes by the data: the embedding's
+# gather (and its transpose's scatter) by the tokens, the loss's read of the
+# target's logit (and its transpose) by the targets; both are ids below the
+# vocabulary vb (the tokenizer's). Such a view reaches from its offset up to
+# (vb - 1)·mul past its own reach (Bulk.bend's View.at: off + Σ st·p +
+# mul·index), not every cell. Only dead's walk uses this bound (the reads
+# of what it keeps); everywhere else an index view is still every cell.
+# Before this the embedding's scatter, the backward's last op, read every
+# cell as far as dead could tell, so it kept every op before it.
+
+# the data's cells [lo, hi), the bound on its ids
+type Ib is Data:
+  Ib{lo: U32, hi: U32, vb: U32}
+
+def ix.box.b(data: Bool, +off: U32, +st: List<&2, U32>, +ns: List<&2, U32>, +mul: U32, +vb: U32) -> Z.Iv:
+  Bool.pick(Z.Iv, data, Z.Iv{off, U32.add(U32.inc(K.reach(st, ns)), U32.mul(U32.sub(vb, 1), mul))}, Z.every())
+
+def ix.at.b(ix: B.Ix, +off: U32, +st: List<&2, U32>, +ns: List<&2, U32>, +ib: Ib) -> Z.Iv:
+  match ix ib:
+    case B.IxNo{} _:
+      Z.Iv{off, U32.inc(K.reach(st, ns))}
+    case B.IxAt{+io, ist, mul} Ib{+lo, +hi, vb}:
+      ix.box.b(Bool.and(U32.is_le(lo, io), U32.is_le(U32.add(io, U32.inc(K.reach(ist, ns))), hi)), off, st, ns, mul, vb)
+
+# a view's box, an index view through the data bounded by its ids
+def box.b(+ns: List<&2, U32>, v: B.View, +ib: Ib) -> Z.Iv:
+  match v:
+    case B.View{+off, +st, ix}:
+      ix.at.b(ix, off, st, ns, ib)
+
+def boxes.b(+ns: List<&2, U32>, vs: List<&2, B.View>, +ib: Ib) -> List<&2, Z.Iv>:
+  match vs:
+    case Nil{}:
+      Nil{}
+    case v <> t:
+      box.b(ns, v, ib) <> boxes.b(ns, t, ib)
+
+def ins.rd.b(vs: List<&2, B.View>, +ns: List<&2, U32>, +e: B.Ex, +j: U32, +ib: Ib) -> List<&2, Z.Iv>:
+  match vs:
+    case Nil{}:
+      Nil{}
+    case v <> t:
+      List.append(&2, Z.Iv, Bool.pick(List<&2, Z.Iv>, uses(e, j), [box.b(ns, v, ib)], Nil{}),
+        ins.rd.b(t, ns, e, U32.inc(j), ib))
+
+def es.rd.b(es: B.Es, +ib: Ib) -> List<&2, Z.Iv>:
+  match es:
+    case B.Es{+ns, red, op, +acc, +out, ins, +ex}:
+      List.append(&2, Z.Iv, ins.rd.b(ins, ns, ex, 0, ib),
+        List.append(&2, Z.Iv, Bool.pick(List<&2, Z.Iv>, U32.is_eq(acc, 0), Nil{}, [box.b(ns, out, ib)]), out.ix(ns, out)))
+
+def seq.rd.b(es: B.Es, +ib: Ib) -> List<&2, Z.Iv>:
+  match es:
+    case B.Es{+ns, red, op, acc, +out, ins, ex}:
+      box.b(ns, out, ib) <> List.append(&2, Z.Iv, boxes.b(ns, ins, ib), out.ix(ns, out))
+
+# what an op reads, as fx has it but for the data's index views
+def rd.b(op: P.Op, +ib: Ib) -> List<&2, Z.Iv>:
+  match op:
+    case P.Mm{+ta, +tb, +m, +n, +k, +nb, al, +ao, +lda, +sa, +bo, +ldb, +sb, +be, +co, +ldc, +sc}:
+      List.append(&2, Z.Iv, [Z.mat.box(ta, m, k, nb, ao, lda, sa), Z.mat.box(tb, k, n, nb, bo, ldb, sb)],
+        Bool.pick(List<&2, Z.Iv>, F32.is_eq(be, 0.0), Nil{}, [Z.mat.box(0, m, n, nb, co, ldc, sc)]))
+    case P.Ein{es, spec, g}:
+      es.rd.b(es, ib)
+    case P.Seq{es, k, rev, c, spec, sl, g}:
+      seq.rd.b(es, ib)
+
 # Constants ----------------------------------------------------------------------
 
 def same.b(a: Bool, +b: Bool) -> Bool:
@@ -260,27 +334,28 @@ def const(ops: List<&2, P.Op>, +dc: List<&2, Z.Iv>) -> List<&2, P.Op>:
 type Dg is Data:
   Dg{live: List<&2, Z.Iv>, acc: List<&2, P.Op>}
 
-def dead.sel(keep: Bool, +f: Fx, op: P.Op, +live: List<&2, Z.Iv>, acc: List<&2, P.Op>) -> Dg:
+def dead.sel(keep: Bool, +f: Fx, +rd: List<&2, Z.Iv>, op: P.Op, +live: List<&2, Z.Iv>, acc: List<&2, P.Op>) -> Dg:
   match keep:
     case True{}:
-      Dg{union(Fx.rd(f), Z.cut.all(Fx.kl(f), live)), op <> acc}
+      Dg{union(rd, Z.cut.all(Fx.kl(f), live)), op <> acc}
     case False{}:
       Dg{live, acc}
 
-def dead.one(+f: Fx, op: P.Op, +live: List<&2, Z.Iv>, acc: List<&2, P.Op>) -> Dg:
-  dead.sel(meets.any(Fx.wr(f), live), f, op, live, acc)
+def dead.one(+f: Fx, +rd: List<&2, Z.Iv>, op: P.Op, +live: List<&2, Z.Iv>, acc: List<&2, P.Op>) -> Dg:
+  dead.sel(meets.any(Fx.wr(f), live), f, rd, op, live, acc)
 
 # ops last first
-def dead.go(ops: List<&2, P.Op>, st: Dg) -> List<&2, P.Op>:
+def dead.go(ops: List<&2, P.Op>, st: Dg, +ib: Ib) -> List<&2, P.Op>:
   match ops st:
     case Nil{} Dg{live, acc}:
       acc
     case +op <> t Dg{+live, acc}:
-      dead.go(t, dead.one(fx(op), op, live, acc))
+      dead.go(t, dead.one(fx(op), rd.b(op, ib), op, live, acc), ib)
 
-# the ops of p whose writes may be read: live, the cells live at the end
-def dead(+live: List<&2, Z.Iv>, p: List<&2, P.Op>) -> List<&2, P.Op>:
-  dead.go(List.reverse(&2, P.Op, p), Dg{live, Nil{}})
+# the ops of p whose writes may be read: live, the cells live at the end; ib
+# the data and the bound on its ids
+def dead(+ib: Ib, +live: List<&2, Z.Iv>, p: List<&2, P.Op>) -> List<&2, P.Op>:
+  dead.go(List.reverse(&2, P.Op, p), Dg{live, Nil{}}, ib)
 
 # Inlining -----------------------------------------------------------------------
 
@@ -597,9 +672,15 @@ def inline(+dd: List<&2, Z.Iv>, +p: List<&2, P.Op>) -> List<&2, P.Op>:
 # The rewrite --------------------------------------------------------------------
 
 # a backward bw rewritten: fwd its forward (whose constants const finds), g
-# the tangents' offset, tin the data's start, x0 the residual stream's, mo
-# the moments' (D = [g + tin, mo): the cells dead at the end)
-def opt(+fwd: List<&2, P.Op>, +g: U32, +tin: U32, +x0: U32, +mo: U32, bw: List<&2, P.Op>) -> List<&2, P.Op>:
-  +dd = {[Z.Iv{U32.add(g, tin), U32.sub(mo, U32.add(g, tin))}] : List<&2, Z.Iv>}
-  +lv = {[Z.Iv{0, U32.add(g, tin)}, Z.Iv{mo, U32.sub(4294967295, mo)}] : List<&2, Z.Iv>}
-  dead(lv, inline(dd, dead(lv, const(bw, shift(consts(fwd, tin, x0), g)))))
+# the tangents' offset, tin the data's start, x0 the residual stream's, ws
+# the workspace's, sc the scalars', mo the moments', vb the vocabulary (the
+# bound on the data's ids). The cells dead at the end: D = [g + tin, mo),
+# and (2026-11-29) the forward's scratch [ws, sc), the workspace's and the
+# head's values, which every forward writes before it reads them (and the
+# update's Muon and clip scratch too): what a backward leaves there no
+# caller reads.
+def opt(+fwd: List<&2, P.Op>, +g: U32, +tin: U32, +x0: U32, +ws: U32, +sc: U32, +mo: U32, +vb: U32, bw: List<&2, P.Op>) -> List<&2, P.Op>:
+  +ib = {Ib{tin, x0, vb} : Ib}
+  +dd = {[Z.Iv{ws, U32.sub(sc, ws)}, Z.Iv{U32.add(g, tin), U32.sub(mo, U32.add(g, tin))}] : List<&2, Z.Iv>}
+  +lv = {[Z.Iv{0, ws}, Z.Iv{sc, U32.sub(U32.add(g, tin), sc)}, Z.Iv{mo, U32.sub(4294967295, mo)}] : List<&2, Z.Iv>}
+  dead(ib, lv, inline(dd, dead(ib, lv, const(bw, shift(consts(fwd, tin, x0), g)))))

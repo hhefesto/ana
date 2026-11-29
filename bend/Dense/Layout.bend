@@ -619,6 +619,13 @@ def Dm.of(+c: C.Config, +mb: Nat) -> Dm:
      U32.div(t, cc), b, U32.div(n, cc), rows.fit(32n, rows.big(n, v), n, v),
      C.Config.rglru(c), C.Config.qk(c), C.Config.sinks(c)}
 
+# m with the head's logits r rows at a time (r divides n): a small model's
+# tests with several head chunks, as fp100m's has (2026-11-29)
+def Dm.rows(m: Dm, +r: U32) -> Dm:
+  match m:
+    case Dm{n, t, d, f, h, hd, v, l, cc, j, b, nc, r0, rg, qk, sk}:
+      Dm{n, t, d, f, h, hd, v, l, cc, j, b, nc, r, rg, qk, sk}
+
 def when(b: Bool, +n: U32) -> U32:
   Bool.pick(U32, b, n, 0)
 
@@ -759,8 +766,9 @@ def Hd.at(+m: Dm, +o: U32) -> Hd:
   +fin = U32.add(ssf, n)
   +lg = U32.add(fin, U32.mul(n, Dm.d(m)))
   +hm = U32.add(lg, U32.mul(Dm.r(m), Dm.v(m)))
-  +hse = U32.add(hm, Dm.r(m))
-  +loss = U32.add(hse, Dm.r(m))
+  # the max and Σ exp of every row (2026-11-29; until then of one chunk's)
+  +hse = U32.add(hm, n)
+  +loss = U32.add(hse, n)
   +ltot = U32.add(loss, n)
   +wsum = U32.add(ltot, 1)
   +wl = U32.add(wsum, 1)
@@ -878,7 +886,7 @@ def Lay.floats(+c: C.Config, +mb: Nat, +cc0: Nat) -> Nat:
   +sm = Nat.add(Nat.add(Nat.mul(12n, nd), Nat.mul(2n, n)), Nat.add(Nat.add(Nat.mul(2n, nh), Nat.mul(2n, bhtt)), Nat.add(Nat.mul(4n, bht), Nat.mul(3n, nf))))
   +x0 = align.n(Nat.add(align.n(params), Nat.mul(3n, n)))
   +ws = Nat.add(x0, Nat.mul(Nat.add(l, 1n), nd))
-  +hdend = Nat.add(Nat.add(ws, Nat.max(gla, sm)), Nat.add(Nat.add(Nat.mul(2n, n), nd), Nat.add(Nat.add(Nat.mul(r, v), Nat.mul(2n, r)), Nat.add(2n, mb))))
+  +hdend = Nat.add(Nat.add(ws, Nat.max(gla, sm)), Nat.add(Nat.add(Nat.mul(2n, n), nd), Nat.add(Nat.add(Nat.mul(r, v), Nat.mul(2n, n)), Nat.add(2n, mb))))
   +g = align.n(Nat.add(align.n(hdend), 16n))
   Nat.add(Nat.add(g, g), Nat.mul(2n, align.n(params)))
 

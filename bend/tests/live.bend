@@ -21,8 +21,11 @@ import ../Dense/Io.bend as Io
 #   live      Live.opt of the deferred one
 #
 # Every cell outside D (the tangents of what is not a parameter, [g + tin,
-# mo): what the backward writes before it reads) the same, the second
-# backward starting from the D the first left, which differs.
+# mo): what the backward writes before it reads) and outside the forward's
+# scratch ([ws, sc): the workspace's and the head's values, which a forward
+# writes before it reads them) the same, the second backward starting from
+# the D and scratch the first left, which differ. The model's head goes 32
+# rows at a time (4 chunks, as fp100m's 8).
 
 def first.diff(xs: List<&2, F32>, ys: List<&2, F32>, +i: Nat) -> Nat:
   match xs ys:
@@ -80,39 +83,47 @@ def verdict(ok: Bool) -> IO(Unit):
     case False{}:
       IO.die(Unit, 1, "live: a backward differs (see FAIL above)")
 
-# the cells below D, then those from the moments on (hi of them)
-type Two is Data:
-  Two{lo: List<&2, F32>, hi: List<&2, F32>}
+# Since 2026-11-29 the forward's scratch [ws, sc) (the workspace's and the
+# head's values) is dead at the end too, so the cells compared are three
+# runs: below the workspace, from the scalars up to D, from the moments on.
+type Three is Data:
+  Three{lo: List<&2, F32>, mid: List<&2, F32>, hi: List<&2, F32>}
 
-def outside.fin(+hi: Nat, +mo: U32, r: Array<F32> & List<&2, F32>) -> Two:
-  (s, xs) = r
-  Two{xs, snap(hi, s, mo)}
+def outside.hi(+hi: Nat, +mo: U32, lo: List<&2, F32>, r: Array<F32> & List<&2, F32>) -> Three:
+  (s, mid) = r
+  Three{lo, mid, snap(hi, s, mo)}
 
-def outside(+lo: U32, +mo: U32, +hi: Nat, s: Array<F32>) -> Two:
-  outside.fin(hi, mo, Io.get(U32.to_nat(lo), s, 0))
+def outside.mid(+mid: Nat, +sc: U32, +hi: Nat, +mo: U32, r: Array<F32> & List<&2, F32>) -> Three:
+  (s, lo) = r
+  outside.hi(hi, mo, lo, Io.get(mid, s, sc))
 
-def compare.two(+lo: Nat, +hi: Nat, x: Two, y: Two) -> IO(Unit):
+def outside(+ws: U32, +sc: U32, +gt: U32, +mo: U32, +hi: Nat, s: Array<F32>) -> Three:
+  outside.mid(U32.to_nat(U32.sub(gt, sc)), sc, hi, mo, Io.get(U32.to_nat(ws), s, 0))
+
+def compare.three(+ws: U32, +sc: U32, +gt: U32, +hi: Nat, x: Three, y: Three) -> IO(Unit):
   match x y:
-    case Two{xl, xh} Two{yl, yh}:
+    case Three{xl, xm, xh} Three{yl, ym, yh}:
       do IO<Unit>:
-        a : Bool <- same("below D", lo, xl, yl)
-        b : Bool <- same("moments on", hi, xh, yh)
-        verdict(Bool.and(a, b))
+        a : Bool <- same("below the workspace", U32.to_nat(ws), xl, yl)
+        b : Bool <- same("scalars up to D", U32.to_nat(U32.sub(gt, sc)), xm, ym)
+        c : Bool <- same("moments on", hi, xh, yh)
+        verdict(Bool.and(a, Bool.and(b, c)))
 
-def compare(+lo: U32, +mo: U32, +n: Nat, x: Array<F32>, y: Array<F32>) -> IO(Unit):
+# gt = g + tin, D's start
+def compare(+ws: U32, +sc: U32, +gt: U32, +mo: U32, +n: Nat, x: Array<F32>, y: Array<F32>) -> IO(Unit):
   +hi = Nat.sub(n, U32.to_nat(mo))
-  compare.two(U32.to_nat(lo), hi, outside(lo, mo, hi, x), outside(lo, mo, hi, y))
+  compare.three(ws, sc, gt, hi, outside(ws, sc, gt, mo, hi, x), outside(ws, sc, gt, mo, hi, y))
 
 def main() -> IO(Unit):
   +c = cfg()
-  +m = L.Dm.of.cc(c, 2n, 16)
+  +m = L.Dm.rows(L.Dm.of.cc(c, 2n, 16), 32)
   +ly = L.Lay.of(c, m)
   +n = Nat.pow(2n, L.Lay.depth(ly))
   +dfr = Z.defer(S.bwd(m, ly, 0.5))
-  +liv = Lv.opt(S.fwd(m, ly), L.Lay.g(ly), L.Lay.tin(ly), L.Lay.x0(ly), L.Lay.m(ly), Z.defer(S.bwd(m, ly, 0.5)))
+  +liv = Lv.opt(S.fwd(m, ly), L.Lay.g(ly), L.Lay.tin(ly), L.Lay.x0(ly), L.Lay.ws(ly), L.Lay.sc(ly), L.Lay.m(ly), L.Dm.v(m), Z.defer(S.bwd(m, ly, 0.5)))
   do IO<Unit>:
     IO.print(counts("deferred", dfr))
     IO.print(counts("live", liv))
     x : Array<F32> <- R.run(two(m, ly, dfr), model.store(c, ly, m))
     y : Array<F32> <- R.run(two(m, ly, liv), model.store(c, ly, m))
-    compare(U32.add(L.Lay.g(ly), L.Lay.tin(ly)), L.Lay.m(ly), n, x, y)
+    compare(L.Lay.ws(ly), L.Lay.sc(ly), U32.add(L.Lay.g(ly), L.Lay.tin(ly)), L.Lay.m(ly), n, x, y)

@@ -5,6 +5,7 @@ import ./Ex.bend as X
 import ./Op.bend as P
 import ./Layout.bend as L
 import ./Model.bend as M
+import ./Zero.bend as Z
 
 # A training step as programs over the store. The forward writes every
 # layer's input and the mean loss; the backward seeds the loss's tangent
@@ -63,15 +64,70 @@ def eval(+m: L.Dm, +ly: L.Lay) -> List<&2, P.Op>:
 def tz(+ly: L.Lay, +lo: U32, +hi: U32) -> P.Op:
   P.zero(U32.sub(hi, lo), U32.add(lo, L.Lay.g(ly)))
 
+# The replay leaves out what it would only write again (2026-11-29). The
+# backward replays a layer's forward (or a head chunk's) to have its
+# intermediates again; the replay is the same ops from the same inputs (x_i
+# and the parameters, which nothing writes between a forward and its
+# backward), so it computes the forward's very values. An op of the replay
+# whose cells nothing wrote since the forward wrote them would write each
+# its own value again: a layer's ops into the residual stream (x_{i+1},
+# from x0 up to the workspace), a head chunk's into its rows of the max,
+# Σ exp and loss (from hm up to ltot): its inputs hold the forward's values
+# again (the replay's own ops wrote them, from the same inputs) and its
+# cells still hold its own. So the replay leaves them out. Then what only
+# they read (the MLP's down projection, into the workspace) is dead, and
+# Live.bend's dead drops it.
+# tests/zero.bend checks the backward with the replays whole against this
+# one, every cell bit for bit.
+def es.box(es: B.Es) -> Z.Iv:
+  match es:
+    case B.Es{+ns, red, op, acc, out, ins, ex}:
+      Z.box(ns, out)
+
+def wr.box(op: P.Op) -> Z.Iv:
+  match op:
+    case P.Mm{ta, tb, +m, +n, k, +nb, al, ao, lda, sa, bo, ldb, sb, be, +co, +ldc, +sc}:
+      Z.mat.box(0, m, n, nb, co, ldc, sc)
+    case P.Ein{es, spec, g}:
+      es.box(es)
+    case P.Seq{es, k, rev, c, spec, sl, g}:
+      es.box(es)
+
+def inside(+x: Z.Iv, +lo: U32, +hi: U32) -> Bool:
+  Bool.and(U32.is_le(lo, Z.Iv.o(x)), U32.is_le(Z.Iv.end(x), hi))
+
+def replay.pick(again: Bool, op: P.Op, rest: List<&2, P.Op>) -> List<&2, P.Op>:
+  match again:
+    case True{}:
+      rest
+    case False{}:
+      op <> rest
+
+def replay.go(ops: List<&2, P.Op>, +lo: U32, +hi: U32) -> List<&2, P.Op>:
+  match ops:
+    case Nil{}:
+      Nil{}
+    case +op <> t:
+      replay.pick(inside(wr.box(op), lo, hi), op, replay.go(t, lo, hi))
+
+# the replay of ops, those writing only [lo, hi) left out when trim (else
+# whole, as until 2026-11-29: bwd.replays)
+def replay(trim: Bool, +ops: List<&2, P.Op>, +lo: U32, +hi: U32) -> List<&2, P.Op>:
+  match trim:
+    case True{}:
+      replay.go(ops, lo, hi)
+    case False{}:
+      ops
+
 # one head chunk's transpose: recompute (unless its values are live), zero
 # the chunk's tangents, transpose
-def bwd.chunks(cs: List<&2, List<&2, P.Op>>, +ly: L.Lay, +hd: L.Hd, live: Bool) -> List<&2, P.Op>:
+def bwd.chunks(cs: List<&2, List<&2, P.Op>>, +ly: L.Lay, +hd: L.Hd, live: Bool, +trim: Bool) -> List<&2, P.Op>:
   match cs:
     case Nil{}:
       Nil{}
     case +c <> t:
-      cat([Bool.pick(List<&2, P.Op>, live, Nil{}, c), [tz(ly, L.Hd.lg(hd), L.Hd.loss(hd))],
-           P.back(L.Lay.g(ly), c, Nil{}), bwd.chunks(t, ly, hd, False{})])
+      cat([Bool.pick(List<&2, P.Op>, live, Nil{}, replay(trim, c, L.Hd.hm(hd), L.Hd.ltot(hd))), [tz(ly, L.Hd.lg(hd), L.Hd.loss(hd))],
+           P.back(L.Lay.g(ly), c, Nil{}), bwd.chunks(t, ly, hd, False{}, trim)])
 
 # the end of the workspace a layer of this kind uses
 def ws.end(g: Bool, +m: L.Dm, +ly: L.Lay) -> U32:
@@ -81,11 +137,11 @@ def ws.end(g: Bool, +m: L.Dm, +ly: L.Lay) -> U32:
     case False{}:
       L.Ws.end(L.Ws.at(m, L.Lay.ws(ly)))
 
-def bwd.layers(ls: List<&2, List<&2, P.Op>>, bs: List<&2, L.BP>, +m: L.Dm, +ly: L.Lay, live: Bool) -> List<&2, P.Op>:
+def bwd.layers(ls: List<&2, List<&2, P.Op>>, bs: List<&2, L.BP>, +m: L.Dm, +ly: L.Lay, live: Bool, +trim: Bool) -> List<&2, P.Op>:
   match ls bs:
     case +l <> t bp <> bt:
-      cat([Bool.pick(List<&2, P.Op>, live, Nil{}, l), [tz(ly, L.Lay.ws(ly), ws.end(L.BP.gla(bp), m, ly))],
-           P.back(L.Lay.g(ly), l, Nil{}), bwd.layers(t, bt, m, ly, False{})])
+      cat([Bool.pick(List<&2, P.Op>, live, Nil{}, replay(trim, l, L.Lay.x0(ly), L.Lay.ws(ly))), [tz(ly, L.Lay.ws(ly), ws.end(L.BP.gla(bp), m, ly))],
+           P.back(L.Lay.g(ly), l, Nil{}), bwd.layers(t, bt, m, ly, False{}, trim)])
     case _ _:
       Nil{}
 
@@ -100,18 +156,25 @@ def bwd.tz(+ly: L.Lay, +hd: L.Hd) -> List<&2, P.Op>:
   [tz(ly, L.Lay.x0(ly), L.Lay.ws(ly)), tz(ly, L.Lay.hd(ly), L.Hd.lg(hd)),
    tz(ly, L.Hd.loss(hd), U32.add(L.Lay.sc(ly), 16))]
 
-# the backward of a micro-batch whose loss carries weight `seed` (1/k for
-# k micro-batches a step): the parameters' tangents accumulate
-def bwd(+m: L.Dm, +ly: L.Lay, +seed: F32) -> List<&2, P.Op>:
+def bwd.as(+m: L.Dm, +ly: L.Lay, +seed: F32, +trim: Bool) -> List<&2, P.Op>:
   +hd = Hd(m, ly)
   +g = L.Lay.g(ly)
   cat([bwd.tz(ly, hd), [P.fill(1, U32.add(L.Lay.lmean(ly), g), seed)],
        P.back(g, M.head.loss(m, ly, hd), Nil{}),
-       bwd.chunks(List.reverse(&2, List<&2, P.Op>, M.head.chunks(nchunks(m), m, ly, hd, 0)), ly, hd, True{}),
+       bwd.chunks(List.reverse(&2, List<&2, P.Op>, M.head.chunks(nchunks(m), m, ly, hd, 0)), ly, hd, True{}, trim),
        P.back(g, M.head.fin(m, ly, hd), Nil{}),
        bwd.layers(List.reverse(&2, List<&2, P.Op>, M.layers(L.Lay.blocks(ly), m, ly, 0)),
-         List.reverse(&2, L.BP, L.Lay.blocks(ly)), m, ly, True{}),
+         List.reverse(&2, L.BP, L.Lay.blocks(ly)), m, ly, True{}, trim),
        P.back(g, M.embed(m, ly), Nil{})])
+
+# the backward of a micro-batch whose loss carries weight `seed` (1/k for
+# k micro-batches a step): the parameters' tangents accumulate
+def bwd(+m: L.Dm, +ly: L.Lay, +seed: F32) -> List<&2, P.Op>:
+  bwd.as(m, ly, seed, True{})
+
+# the backward with its replays whole (as until 2026-11-29): the same store
+def bwd.replays(+m: L.Dm, +ly: L.Lay, +seed: F32) -> List<&2, P.Op>:
+  bwd.as(m, ly, seed, False{})
 
 # the parameters' tangents to zero (a step's start)
 def zero.grads(+ly: L.Lay) -> List<&2, P.Op>:

@@ -78,8 +78,14 @@ def gla.mix(n: Nat, +hh: U32, +m: L.Dm, +w: L.Wg) -> List<&2, P.Op>:
         U32.add(L.Wg.qkv(w), U32.add(U32.mul(2, d), U32.mul(hh, hd))), d3, U32.mul(cc, d3), 0.0,
         U32.add(L.Wg.oi(w), U32.mul(hh, hd)), d, U32.mul(cc, d)} <> gla.mix(p, U32.inc(hh), m, w)
 
+# The softmax layers' products go a window at a time, each one batched over
+# the window's heads (stride hd in q, k, v and mix, t·t in s and e): b
+# products of h matrices, not h products of b as until 2026-11-29 (the
+# same sums, each matrix's own; run 9: 4 calls of 12 instead of 12 of 4,
+# the t×t outputs written by bigger launches).
+
 # softmax scores s[w,h,t,t'] = q[w,t,h,:]·k[w,t',h,:]
-def sm.scores(n: Nat, +hh: U32, +m: L.Dm, +w: L.Ws, +qo: U32, +ko: U32, +ld: U32) -> List<&2, P.Op>:
+def sm.scores(n: Nat, +ww: U32, +m: L.Dm, +w: L.Ws, +qo: U32, +ko: U32, +ld: U32) -> List<&2, P.Op>:
   match n:
     case 0n:
       Nil{}
@@ -87,12 +93,13 @@ def sm.scores(n: Nat, +hh: U32, +m: L.Dm, +w: L.Ws, +qo: U32, +ko: U32, +ld: U32
       +t = L.Dm.t(m)
       +hd = L.Dm.hd(m)
       +tt = U32.mul(t, t)
-      P.Mm{0, 1, t, t, hd, L.Dm.b(m), 1.0,
-        U32.add(qo, U32.mul(hh, hd)), ld, U32.mul(t, ld), U32.add(ko, U32.mul(hh, hd)), ld, U32.mul(t, ld), 0.0,
-        U32.add(L.Ws.s(w), U32.mul(hh, tt)), t, U32.mul(L.Dm.h(m), tt)} <> sm.scores(p, U32.inc(hh), m, w, qo, ko, ld)
+      +tl = U32.mul(ww, U32.mul(t, ld))
+      P.Mm{0, 1, t, t, hd, L.Dm.h(m), 1.0,
+        U32.add(qo, tl), ld, hd, U32.add(ko, tl), ld, hd, 0.0,
+        U32.add(L.Ws.s(w), U32.mul(ww, U32.mul(L.Dm.h(m), tt))), t, tt} <> sm.scores(p, U32.inc(ww), m, w, qo, ko, ld)
 
 # softmax values mix[w,t,h,:] = Σ_t' e[w,h,t,t'] v[w,t',h,:]
-def sm.mix(n: Nat, +hh: U32, +m: L.Dm, +w: L.Ws) -> List<&2, P.Op>:
+def sm.mix(n: Nat, +ww: U32, +m: L.Dm, +w: L.Ws) -> List<&2, P.Op>:
   match n:
     case 0n:
       Nil{}
@@ -102,10 +109,10 @@ def sm.mix(n: Nat, +hh: U32, +m: L.Dm, +w: L.Ws) -> List<&2, P.Op>:
       +d = L.Dm.d(m)
       +d3 = U32.mul(3, d)
       +tt = U32.mul(t, t)
-      P.Mm{0, 0, t, hd, t, L.Dm.b(m), 1.0,
-        U32.add(L.Ws.e(w), U32.mul(hh, tt)), t, U32.mul(L.Dm.h(m), tt),
-        U32.add(L.Ws.qkv(w), U32.add(U32.mul(2, d), U32.mul(hh, hd))), d3, U32.mul(t, d3), 0.0,
-        U32.add(L.Ws.mix(w), U32.mul(hh, hd)), d, U32.mul(t, d)} <> sm.mix(p, U32.inc(hh), m, w)
+      P.Mm{0, 0, t, hd, t, L.Dm.h(m), 1.0,
+        U32.add(L.Ws.e(w), U32.mul(ww, U32.mul(L.Dm.h(m), tt))), t, tt,
+        U32.add(L.Ws.qkv(w), U32.add(U32.mul(2, d), U32.mul(ww, U32.mul(t, d3)))), d3, hd, 0.0,
+        U32.add(L.Ws.mix(w), U32.mul(ww, U32.mul(t, d))), d, hd} <> sm.mix(p, U32.inc(ww), m, w)
 
 def gla.gate(g: Bool, +m: L.Dm, +bp: L.BP, +w: L.Wg) -> List<&2, P.Op>:
   match g:
@@ -310,16 +317,20 @@ def sm(+m: L.Dm, +bp: L.BP, +x: U32, +xo: U32, +w: L.Ws) -> List<&2, P.Op>:
     # q·k per head, every (t, t'), scaled by 1/sqrt(hd) where it is used:
     # every use selects t' ≤ t (and its derivative is 0 elsewhere), so the
     # entries above the diagonal carry no meaning
-    sm.scores(U32.to_nat(h), 0, m, w, qo, ko, ld),
+    sm.scores(U32.to_nat(b), 0, m, w, qo, ko, ld),
     [# the row maximum: a constant of the softmax, so no gradient flows
      P.ein(B.Es{[b, h, t, t], 8, 1, 0, v(L.Ws.m1(w), [ht, t, 1, 0]), [v(L.Ws.s(w), [htt, tt, t, 1])],
        X.sel(causal, X.mul(X.k(sc), X.x(0)), X.k(F32.neg(X.inf())))}, False{})],
     sm.max(sk, m, bp, w),
     [op(B.Es{[b, h, t, t], 0, 0, 0, v(L.Ws.e(w), [htt, tt, t, 1]), [v(L.Ws.s(w), [htt, tt, t, 1]), v(mo, [ht, t, 1, 0])],
        X.sel(causal, X.exp(X.sub(X.mul(X.k(sc), X.x(0)), X.x(1))), X.k(0.0))}),
-     op(B.Es{[b, h, t, t], 8, 0, 0, v(L.Ws.se(w), [ht, t, 1, 0]), [v(L.Ws.e(w), [htt, tt, t, 1])], X.x(0)})],
+     # Σ_t' e: e is +0 past the diagonal, so the sum reads only t' ≤ t (the
+     # same addends in the same order; a select's unread arm is not loaded,
+     # so this reads half of e)
+     op(B.Es{[b, h, t, t], 8, 0, 0, v(L.Ws.se(w), [ht, t, 1, 0]), [v(L.Ws.e(w), [htt, tt, t, 1])],
+       X.sel(causal, X.x(0), X.k(0.0))})],
     sm.den(sk, m, bp, w, mo),
-    sm.mix(U32.to_nat(h), 0, m, w),
+    sm.mix(U32.to_nat(b), 0, m, w),
     [op(B.Es{[b, h, t, hd], 0, 0, 0, v(L.Ws.att(w), [U32.mul(t, d), hd, d, 1]),
        [v(L.Ws.mix(w), [U32.mul(t, d), hd, d, 1]), v(deno, [ht, t, 1, 0])],
        X.mul(X.div(X.k(1.0), X.x(1)), X.x(0))})],
@@ -336,17 +347,22 @@ def head.fin(+m: L.Dm, +ly: L.Lay, +hd: L.Hd) -> List<&2, P.Op>:
   norm(L.Dm.n(m), L.Dm.d(m), L.Lay.x(ly, m, L.Dm.l(m)), L.Lay.fin(ly), L.Hd.ssf(hd), L.Hd.fin(hd))
 
 # rows r0 .. r0+r of the tied head: logits, their max, Σ exp, and each
-# row's loss lse − logit[target]
+# row's loss lse − logit[target]. The max and Σ exp of row r0 + i lie at
+# hm + r0 + i and hse + r0 + i (since 2026-11-29; before, every chunk's at
+# hm + i, hse + i), so the backward's replay of a chunk needs only its
+# logits (Step.bend's bwd.chunks)
 def head.chunk(+m: L.Dm, +ly: L.Lay, +hd: L.Hd, +r0: U32) -> List<&2, P.Op>:
   +r = L.Dm.r(m)
   +d = L.Dm.d(m)
   +vo = L.Dm.v(m)
+  +hm = U32.add(L.Hd.hm(hd), r0)
+  +hse = U32.add(L.Hd.hse(hd), r0)
   [P.linear(r, d, vo, U32.add(L.Hd.fin(hd), U32.mul(r0, d)), d, 0, L.Hd.lg(hd), vo),
-   P.ein(B.Es{[r, vo], 2, 1, 0, v(L.Hd.hm(hd), [1, 0]), [v(L.Hd.lg(hd), [vo, 1])], X.x(0)}, False{}),
-   op(B.Es{[r, vo], 2, 0, 0, v(L.Hd.hse(hd), [1, 0]), [v(L.Hd.lg(hd), [vo, 1]), v(L.Hd.hm(hd), [1, 0])],
+   P.ein(B.Es{[r, vo], 2, 1, 0, v(hm, [1, 0]), [v(L.Hd.lg(hd), [vo, 1])], X.x(0)}, False{}),
+   op(B.Es{[r, vo], 2, 0, 0, v(hse, [1, 0]), [v(L.Hd.lg(hd), [vo, 1]), v(hm, [1, 0])],
      X.exp(X.sub(X.x(0), X.x(1)))}),
    op(B.Es{[r], 0, 0, 0, v(U32.add(L.Hd.loss(hd), r0), [1]),
-     [v(L.Hd.hm(hd), [1]), v(L.Hd.hse(hd), [1]), B.View{L.Hd.lg(hd), [vo], B.IxAt{U32.add(L.Lay.ttg(ly), r0), [1], 1}},
+     [v(hm, [1]), v(hse, [1]), B.View{L.Hd.lg(hd), [vo], B.IxAt{U32.add(L.Lay.ttg(ly), r0), [1], 1}},
       v(U32.add(L.Lay.tw(ly), r0), [1])],
      X.mul(X.sub(X.add(X.x(0), X.log(X.x(1))), X.x(2)), X.x(3))})]
 
