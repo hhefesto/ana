@@ -6,6 +6,7 @@ import ./Dense/Layout.bend as L
 import ./Dense/Step.bend as S
 import ./Dense/Batch.bend as Bt
 import ./Dense/Zero.bend as Z
+import ./Dense/Live.bend as Lv
 import ./Train.bend as Tr
 
 # bend-perf: the census of one training step's programs (2026-11-18, the
@@ -148,6 +149,7 @@ def census(+c: C.Config, +mb: Nat, +cc: Nat) -> IO(Unit):
     lines(S.update(True{}, ly, h, m, 1.0), "upd", 0n)
     lines(Bt.update(True{}, ly, h, m, 1.0), "updb", 0n)
     lines(Z.defer(S.bwd(m, ly, k)), "bwdz", 0n)
+    lines(Lv.opt(S.fwd(m, ly), L.Lay.g(ly), L.Lay.tin(ly), L.Lay.x0(ly), L.Lay.m(ly), Z.defer(S.bwd(m, ly, k))), "bwdl", 0n)
 
 def census.args(xs: List<String>) -> IO(Unit):
   match xs:

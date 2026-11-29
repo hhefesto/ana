@@ -503,6 +503,23 @@
             ./zero +RTS --threads 4 -RTS
             touch $out
           '';
+          # Live cells (Dense/Live.bend, 2026-11-29, in the trainer): the
+          # backward rewritten by what its cells are for (const: transposes
+          # into constants' tangents drop; dead: ops nothing reads drop;
+          # inline: a map into cells only its next einsum reads is computed
+          # inside that einsum); a small model's two micro-batches (gggsgggs),
+          # every cell outside D bit for bit against the deferred backward;
+          # mutants of const and inline fail it (tests/live.bend)
+          bend-live = pkgs.runCommand "bend-live" { nativeBuildInputs = [ (bendVerdictFor pkgs) ]; } ''
+            export HOME=$TMPDIR
+            cp -r ${bendSrc}/bend src
+            chmod -R u+w src
+            bend src/Dense/Live.bend --check-only | tee check.out
+            grep -qx 'ALL PROOFS CHECK' check.out
+            bend src/tests/live.bend -o live
+            ./live +RTS --threads 4 -RTS
+            touch $out
+          '';
           # Small products as einsums (Dense/Small.bend, 2026-11-28; measured
           # slower on a 5090, so the trainer does not use it): a small
           # model's two micro-batches with every product of sides at most 64

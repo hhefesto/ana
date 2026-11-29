@@ -13,6 +13,7 @@ import ./Dense/Run.bend as R
 import ./Dense/Step.bend as S
 import ./Dense/Batch.bend as Bt
 import ./Dense/Zero.bend as Zr
+import ./Dense/Live.bend as Lv
 import ./Dense/Io.bend as Io
 import ./Dense/Ckpt.bend as Dk
 import ./Dense/Plan.bend as Pl
@@ -480,6 +481,12 @@ def micro.check.if(ok: Bool, +batch: Nat, +mb: Nat) -> IO(Unit):
 def micro.check(+batch: Nat, +mb: Nat) -> IO(Unit):
   micro.check.if(Nat.is_eq(Nat.mod(batch, Nat.max(mb, 1n)), 0n), batch, mb)
 
+# a micro-batch's backward: Step.bend's, its zeros deferred (Dense/Zero.bend),
+# then rewritten by its live cells (Dense/Live.bend; tests/live.bend: every
+# cell the trainer reads afterwards bit for bit)
+def bwd.of(+m: L.Dm, +ly: L.Lay, +seed: F32) -> List<&2, P.Op>:
+  Lv.opt(S.fwd(m, ly), L.Lay.g(ly), L.Lay.tin(ly), L.Lay.x0(ly), L.Lay.m(ly), Zr.defer(S.bwd(m, ly, seed)))
+
 def run(+c: C.Config, +tok: Tr.Tok, +text: List<&2, U32>, +hp: Hp, +muon: Bool, +mu: F32, +wd: F32, +clip: F32,
         +steps: Nat, +out: String, +evals: Nat, +chunk: Nat) -> IO(Unit):
   +sp = D.split(D.encode.all(Tr.Tok.b(tok), D.documents(text)))
@@ -488,7 +495,7 @@ def run(+c: C.Config, +tok: Tr.Tok, +text: List<&2, U32>, +hp: Hp, +muon: Bool, 
   +nw = List.length(&2, List<&2, U32>, train)
   +m = L.Dm.of.cc(c, Hp.mb(hp), U32.from_nat(chunk))
   +ly = L.Lay.of(c, m)
-  +rn = {Run{m, ly, S.fwd(m, ly), Zr.defer(S.bwd(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp)))))),
+  +rn = {Run{m, ly, S.fwd(m, ly), bwd.of(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp))))),
             Bt.update(muon, ly, S.Hy{Hp.b1(hp), Hp.b2(hp), Hp.eps(hp), wd, mu}, m, clip), Ms.MsOff{}} : Run}
   +scale = bpb.scale(Tr.Tok.b(tok), vw)
   do IO<Unit>:
@@ -772,7 +779,7 @@ def run.hot.mk(+c: C.Config, +tok: Tr.Tok, +plan: List<&2, U32>, +hp: Hp, +muon:
                +hs: Hs, +chunk: Nat, +mk: Ms.Mask, s: Array<F32>) -> IO(Unit):
   +m = L.Dm.of.cc(c, Hp.mb(hp), U32.from_nat(chunk))
   +ly = L.Lay.of(c, m)
-  +rn = {Run{m, ly, S.fwd(m, ly), Zr.defer(S.bwd(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp)))))),
+  +rn = {Run{m, ly, S.fwd(m, ly), bwd.of(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp))))),
             Bt.update(muon, ly, S.Hy{Hp.b1(hp), Hp.b2(hp), Hp.eps(hp), wd, mu}, m, clip), mk} : Run}
   +step0 = Dk.Src.step(Hs.src(hs))
   +ss = Pl.remaining(Pl.shift(Pl.parse(plan), Hs.base(hs)), step0)
