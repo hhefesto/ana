@@ -487,6 +487,34 @@
             ./kern +RTS --threads 4 -RTS
             touch $out
           '';
+          # Deferred zeros (Dense/Zero.bend, bendbis's K4, 2026-11-28): a
+          # small model's two micro-batches (gggsgggs), the backward as it
+          # was, trimmed (Step.bend's bwd.tz) and deferred, every cell of the
+          # store bit for bit; small programs the backward does not exercise
+          # (a lone zero, strided and long-strided overwrites, products apart
+          # and overlapping); 8 mutants of Zero.bend fail it (tests/zero.bend)
+          bend-zero = pkgs.runCommand "bend-zero" { nativeBuildInputs = [ (bendVerdictFor pkgs) ]; } ''
+            export HOME=$TMPDIR
+            cp -r ${bendSrc}/bend src
+            chmod -R u+w src
+            bend src/Dense/Zero.bend --check-only | tee check.out
+            grep -qx 'ALL PROOFS CHECK' check.out
+            bend src/tests/zero.bend -o zero
+            ./zero +RTS --threads 4 -RTS
+            touch $out
+          '';
+          # Small products as einsums (Dense/Small.bend, 2026-11-28; measured
+          # slower on a 5090, so the trainer does not use it): a small
+          # model's two micro-batches with every product of sides at most 64
+          # an einsum, every cell bit for bit (tests/small.bend)
+          bend-small = pkgs.runCommand "bend-small" { nativeBuildInputs = [ (bendVerdictFor pkgs) ]; } ''
+            export HOME=$TMPDIR
+            cp -r ${bendSrc}/bend src
+            chmod -R u+w src
+            bend src/tests/small.bend -o small
+            ./small +RTS --threads 4 -RTS
+            touch $out
+          '';
           # Muon batched (Dense/Batch.bend, bendbis's K1, 2026-11-28): two
           # small4 steps with the batched update against Step.bend's, every
           # parameter and moment bit for bit (one chunk a shape, chunks of 2, of 3), as a

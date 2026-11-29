@@ -276,3 +276,63 @@ user's call on numerics), and the einsums fused (380 ms of memory-bound passes t
 epilogue, row kernels for the norms and softmax, a fused attention for the 3 softmax layers, GLA's chunk in one
 kernel). Both: ~0.44 s, about 1.9x. Without BF16: ~0.65 s, about 1.3x. Graphs stay in, off by default
 (`BEND_GRAPH=1`); the batched Muon stays on (fewer ops, the same bits on the CPU, 10 ms less GPU time).
+
+## 8. Where the step goes, deferred zeros, small products (2026-11-28)
+
+The user, 11-28: "The goal isn't satisfied yet: keep working" (the goal: "ana's training with bendbis should be twice
+as fast as training with vanilla bend"). BF16 operands, the one item that alone moves the products, is still the
+user's call, so this round took what does not change the numerics.
+
+**The census joined with the profile.** `bend-perf` now prints the batched update (`updb`) and the deferred backward
+(`bwdz`) too; its op list, in run order (zero, then forward and backward four times, then the update), matches s7's
+profiled step 2 line for line (7,146 ops; only the update's bias-correction constants differ), so every profiled
+millisecond has its op. By phase and kind (ms a step, 4 micro-batches):
+
+| | products | maps | reductions | fills | Seq | copies |
+|---|---|---|---|---|---|---|
+| forward | 115.9 | 30.4 | 30.2 | 0.4 | 6.4 | 4.9 |
+| backward | 369.5 | 144.6 | 87.4 | 43.5 | 13.0 | 1.6 |
+| update | 20.2 | 16.5 | 0.7 | 0.3 (zero) | | |
+
+The maps and reductions already run at about the memory's speed (their bytes over 1.79 TB/s: maps 202 ms of
+traffic for 192 ms, so L2 helps); only fewer passes make them faster. The backward's products are 3.2 times the
+forward's, not 2: **the backward recomputes the forward** (Step.bend: every layer's intermediates into the one
+shared workspace, the last layer's and head chunk's excepted). Summed from the forward's own op times, the
+recomputation is 162 ms a step: layers 0-10 138.5 ms, head chunks 0-6 23.6 ms. Keeping every layer's workspace
+instead would take 3.4G more floats (a GLA layer's is 228M, a softmax layer's 529M, 402M of it the t×t scores and
+exponentials); the store is one Array<F32> of at most 2^31 floats and run 9's already holds 1.77G, so 380M are free:
+two softmax layers' workspaces without the t×t maps (126M each), about 26 ms. Not done yet; what would make room is a
+fused attention (no t×t maps, which also frees their tangents: 804M floats).
+
+**Deferred zeros** (`bend/Dense/Zero.bend`, in the trainer): a program rewrite by four laws of the meaning: a zero
+commutes with an op that does not touch its cells; zeros split; a zero then an op that adds into exactly those cells
+is that op overwriting them (acc 0, β 0); a zero then an op that overwrites them is that op. So each zero moves as
+late as it can, drops where its cells are overwritten, and the ops that added into zeros stop reading them. Plus
+Step.bend's `bwd.tz`: the backward's opening zero no longer covers the workspace and the logit rows, which each layer
+and each head chunk zero again before anything reads them (563M of its 651M floats a micro-batch). A micro-batch's
+backward: zeros 4.56G floats → 1.50G, accumulating reads 5.82G → 3.32G, 1,262 ops → 1,431 (the zeros now come in
+pieces). `tests/zero.bend`: a gggsgggs model's two micro-batches, the backward as it was, trimmed and deferred, every
+cell of the store bit for bit, plus small programs the backward does not reach; 8 mutants fail it (`checks.bend-zero`).
+On olimpo's CPU four small4 steps save the same parameters, byte for byte.
+
+**Small products as einsums** (`bend/Dense/Small.bend`, not in the trainer): GLA's chunk products (16x64x64 and
+friends, 6,144 at once) run at 4.3 TFLOP/s in cuBLAS; written as einsums, term for term the same sum (bit for bit on
+the CPU, `tests/small.bend`, 4 mutants fail and one equivalent survives), they go to bulk.c's einsum kernels.
+
+One rented RTX 5090 (vast 63105853, California, $0.59/h), 19:46:17-19:52:36, **6.3 minutes** (15.5 of the hour so
+far); logs run/v9/speed/s8, driver s8/go8.sh:
+
+| Trainer | ms a step | |
+|---|---|---|
+| vanilla (as in §7) | 878 | this box (846 on s7's) |
+| + K1 + deferred zeros | **826** | 1.06x; losses the same to 1e-6 |
+| + small products as einsums | 1,313 | their 432 einsums take 532 ms (cuBLAS: 61) |
+
+In the profiled step (the third trainer) the zero fills take 15.6 ms instead of 44 (833 of them, most small), and the
+other einsums 294 ms instead of 336. The einsum kernels are a thread an output reading its inputs term by term, so
+the small products stay cuBLAS's; Small.bend waits for an einsum kernel that tiles.
+
+Where that leaves twice as fast (≤ 439 ms on this box): 826 ms now. Left, by size: BF16 operands for the products
+(~450 ms → ~230; the user's call), the recomputation (162 ms; needs the room a fused attention frees), the t×t
+passes of the 3 softmax layers (~100 ms of einsums and 25 of products; a fused attention), GLA's chunk einsums
+(~35 ms). Without BF16 that is ~0.55-0.6 s at best, 1.5x; with it, about 2x.

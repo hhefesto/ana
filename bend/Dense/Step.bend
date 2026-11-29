@@ -89,12 +89,23 @@ def bwd.layers(ls: List<&2, List<&2, P.Op>>, bs: List<&2, L.BP>, +m: L.Dm, +ly: 
     case _ _:
       Nil{}
 
+# the tangents zeroed at the backward's start: the residual stream's, the
+# head's but its logit rows, and the scalars. Not the workspace's, which each
+# layer zeroes before its transposes (bwd.layers), nor the logit rows', which
+# each head chunk zeroes (bwd.chunks): until 2026-11-28 this was one zero
+# from x0 to the scalars (651M floats a micro-batch at run 9's setting, 563M
+# of them zeroed again before anything read them); the store the backward
+# leaves is the same
+def bwd.tz(+ly: L.Lay, +hd: L.Hd) -> List<&2, P.Op>:
+  [tz(ly, L.Lay.x0(ly), L.Lay.ws(ly)), tz(ly, L.Lay.hd(ly), L.Hd.lg(hd)),
+   tz(ly, L.Hd.loss(hd), U32.add(L.Lay.sc(ly), 16))]
+
 # the backward of a micro-batch whose loss carries weight `seed` (1/k for
 # k micro-batches a step): the parameters' tangents accumulate
 def bwd(+m: L.Dm, +ly: L.Lay, +seed: F32) -> List<&2, P.Op>:
   +hd = Hd(m, ly)
   +g = L.Lay.g(ly)
-  cat([[tz(ly, L.Lay.x0(ly), U32.add(L.Lay.sc(ly), 16)), P.fill(1, U32.add(L.Lay.lmean(ly), g), seed)],
+  cat([bwd.tz(ly, hd), [P.fill(1, U32.add(L.Lay.lmean(ly), g), seed)],
        P.back(g, M.head.loss(m, ly, hd), Nil{}),
        bwd.chunks(List.reverse(&2, List<&2, P.Op>, M.head.chunks(nchunks(m), m, ly, hd, 0)), ly, hd, True{}),
        P.back(g, M.head.fin(m, ly, hd), Nil{}),

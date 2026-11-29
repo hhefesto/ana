@@ -12,6 +12,7 @@ import ./Dense/Op.bend as P
 import ./Dense/Run.bend as R
 import ./Dense/Step.bend as S
 import ./Dense/Batch.bend as Bt
+import ./Dense/Zero.bend as Zr
 import ./Dense/Io.bend as Io
 import ./Dense/Ckpt.bend as Dk
 import ./Dense/Plan.bend as Pl
@@ -487,7 +488,7 @@ def run(+c: C.Config, +tok: Tr.Tok, +text: List<&2, U32>, +hp: Hp, +muon: Bool, 
   +nw = List.length(&2, List<&2, U32>, train)
   +m = L.Dm.of.cc(c, Hp.mb(hp), U32.from_nat(chunk))
   +ly = L.Lay.of(c, m)
-  +rn = {Run{m, ly, S.fwd(m, ly), S.bwd(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp))))),
+  +rn = {Run{m, ly, S.fwd(m, ly), Zr.defer(S.bwd(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp)))))),
             Bt.update(muon, ly, S.Hy{Hp.b1(hp), Hp.b2(hp), Hp.eps(hp), wd, mu}, m, clip), Ms.MsOff{}} : Run}
   +scale = bpb.scale(Tr.Tok.b(tok), vw)
   do IO<Unit>:
@@ -771,7 +772,7 @@ def run.hot.mk(+c: C.Config, +tok: Tr.Tok, +plan: List<&2, U32>, +hp: Hp, +muon:
                +hs: Hs, +chunk: Nat, +mk: Ms.Mask, s: Array<F32>) -> IO(Unit):
   +m = L.Dm.of.cc(c, Hp.mb(hp), U32.from_nat(chunk))
   +ly = L.Lay.of(c, m)
-  +rn = {Run{m, ly, S.fwd(m, ly), S.bwd(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp))))),
+  +rn = {Run{m, ly, S.fwd(m, ly), Zr.defer(S.bwd(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp)))))),
             Bt.update(muon, ly, S.Hy{Hp.b1(hp), Hp.b2(hp), Hp.eps(hp), wd, mu}, m, clip), mk} : Run}
   +step0 = Dk.Src.step(Hs.src(hs))
   +ss = Pl.remaining(Pl.shift(Pl.parse(plan), Hs.base(hs)), step0)

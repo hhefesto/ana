@@ -5,6 +5,8 @@ import ./Dense/Kern.bend as K
 import ./Dense/Layout.bend as L
 import ./Dense/Step.bend as S
 import ./Dense/Batch.bend as Bt
+import ./Dense/Zero.bend as Z
+import ./Dense/Small.bend as Sm
 import ./Train.bend as Tr
 
 # kern-perf: one training step's programs (Perf.bend's census) compiled
@@ -28,6 +30,11 @@ def phase(+len: U32, +ph: String, +ops: List<&2, P.Op>) -> IO(Unit):
   IO.print(tab([ph, Nat.show(List.length(&2, P.Op, ops)), Nat.show(K.launches(ks)),
                 Nat.show(K.groups(ks)), Nat.show(K.fused(ks))]))
 
+# a program's ops, the cells its zeros write, the cells its accumulating
+# ops read back (Dense/Zero.bend's deferred zeros: what they save)
+def zrow(+ph: String, +ops: List<&2, P.Op>) -> IO(Unit):
+  IO.print(tab([ph, Nat.show(List.length(&2, P.Op, ops)), Nat.show(Z.zero.cells(ops)), Nat.show(Z.acc.cells(ops))]))
+
 def census(+c: C.Config, +mb: Nat, +cc: Nat) -> IO(Unit):
   +m = L.Dm.of.cc(c, mb, U32.from_nat(cc))
   +ly = L.Lay.of(c, m)
@@ -41,6 +48,11 @@ def census(+c: C.Config, +mb: Nat, +cc: Nat) -> IO(Unit):
     phase(len, "bwd", S.bwd(m, ly, k))
     phase(len, "upd", S.update(True{}, ly, h, m, 1.0))
     phase(len, "upd.batched", Bt.update(True{}, ly, h, m, 1.0))
+    IO.print(tab(["zeros", "ops", "zero cells", "acc cells"]))
+    zrow("bwd", S.bwd(m, ly, k))
+    zrow("bwd.deferred", Z.defer(S.bwd(m, ly, k)))
+    IO.print(tab(["products", "fwd", "fwd.einsums", "bwd", "bwd.einsums"]))
+    IO.print(tab(["", Nat.show(Sm.mms(S.fwd(m, ly))), Nat.show(Sm.mms(Sm.einsums(S.fwd(m, ly)))), Nat.show(Sm.mms(S.bwd(m, ly, k))), Nat.show(Sm.mms(Sm.einsums(S.bwd(m, ly, k))))]))
 
 def nat.of(+s: String, +d: Nat) -> Nat:
   Tr.nat.or(s, d)
