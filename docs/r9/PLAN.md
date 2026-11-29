@@ -414,3 +414,41 @@ step, 512-row ones at a fraction of the big ones' rate) and more einsums and zer
 
 Twice as fast is ≤ 398 ms on this box; the trainer is at 650. Left, as §9 has it: a fused attention (the t×t maps
 never stored), the recomputation, fewer passes of the remaining einsums.
+
+## 11. Live cells in the trainer (2026-11-29)
+
+`bend/Dense/Live.bend` rewrites the backward by what its cells are for. D is the tangents of what is not a parameter,
+[g + tin, mo): every backward writes them before it reads them, so a rewrite is sound when it leaves every cell
+outside D as it was. Three laws: **const** (a transpose into a constant's tangent drops: the softmax's row maximum,
+the head's, the weights' sum, the data), **dead** (an op whose writes nothing reads drops; in the trainer this drops
+almost nothing, since a view through an index may read any cell), **inline** (a map A into dense cells O, read only by
+its next einsum C over the same loop and through A's own view, and dead after it, is computed inside C by the same F32
+steps A's put takes; O is never written). The trainer's backward is `Live.opt` of the deferred one
+(TrainDense.bend `bwd.of`). At run 9's setting a micro-batch's backward goes from 1,431 ops to 1,397, most of what goes
+being the softmax layers' t×t passes.
+
+Checks: `tests/live.bend` (flake check `bend-live`) runs a small model's two micro-batches (gggsgggs) both ways and
+compares every cell outside D bit for bit; mutants of const (the parameters taken for constants) and of inline (an
+accumulating A's old value dropped, C' reading the wrong input) fail it. bend-dense's six-step goldens are unchanged,
+and a 4-step small4-v3 CPU run writes the same checkpoint byte for byte with and without Live, under vanilla Bend and
+under bendbis.
+
+One rented RTX 5090 (vast 63158933, California, $0.59/h, 04:55:43-05:01:29, 5.8 minutes; **58.6 of the 90 minutes**;
+logs run/v9/speed/s11, driver s11/go11.sh), all three trainers built by the same compilers as s10:
+
+| Trainer | ms a step | |
+|---|---|---|
+| vanilla | 880 | this box (795 on s10's) |
+| selective BF16 (f0a760e) | 714 | 1.23x |
+| + Live (d75636d) | **689** | **1.28x**; losses within 5e-5 of f0a760e's over 14 steps |
+
+Where Live's step goes (step 2, each op timed alone, 693 ms): products 389, einsums 288, zeros 16. Largest left:
+
+- the softmax layers' t×t work, ~90 ms: products 56 (2048×64×2048 and 2048×2048×64, ×4 heads a call, at 30-40 TF),
+  einsums ~35; a fused attention would leave ~15-25 (still the open question of how to build it);
+- the GLA layers' chunk products, ~47 ms: cuBLAS's batched 16×64×64, 64×64×16, 16×64×16 (6,144 matrices a call) run
+  at 1-9 TF, 2-7 times their memory time;
+- the recomputation (~160 ms under tf32), bound by the store's 2^31 floats;
+- the rest of the einsums (~250 ms), at the memory's speed: only fewer passes help.
+
+Twice as fast is ≤ 440 ms on this box; the trainer is at 689.
