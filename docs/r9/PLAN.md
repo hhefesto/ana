@@ -231,3 +231,48 @@ leaves over a 2^27-cell store (on olimpo's CPU: 0, 0.10, 0.26 and 0.80 ms). That
 takes for the whole scan or any of these products: on this runtime no `!` kernel, however fast its
 body, beats bulk.c one op a call. It could only pay if one `!` carried many ops (a layer, a step), or
 if upstream's CUDA lane made a call cheaper.
+
+## 7. K1 and graphs on a 5090: the launches were never the bound (2026-11-28)
+
+The user, 11-28: "/goal ana's training with bendbis should be twice as fast as training with vanilla bend" and "Once
+you have enough items to be tested on a gpu, you have permission to rent a gpu box, but keep the rent time below an
+hour." Two items, both in this commit:
+
+- **Muon batched** (`bend/Dense/Batch.bend`, K1 of bendbis's DESIGN.md): each shape's matrices get scratch of their
+  own and run Newton-Schulz in lockstep, one strided batched product or one einsum per op for all of them. The update
+  goes from 2,926 ops to 325 (kern-perf: 111 launches). `tests/batch.bend`: on the CPU every parameter and moment bit
+  for bit against Step.bend's update over two small4 steps (one chunk a shape, chunks of 2 and of 3, and as a kernel
+  program), plus runs and chunks as numbers; six mutants fail it, one survives and is equivalent (the norms' cells
+  moved into PX, which the products write before anything reads it). The trainer (TrainDense.bend) uses it; on
+  olimpo's CPU four small4 Muon steps save the very same parameters, byte for byte, as before.
+- **Graphs** (`BulkIo.bend` bk.graph.open/close, `bulk.c`, `Dense/Run.bend` run.k): each of the trainer's four
+  programs captured once as a CUDA graph and replayed with one launch, Bend queuing nothing.
+
+One rented RTX 5090 (vast 63101236, Vietnam, $0.58/h, 400 W), 18:54:26-19:03:36, **9.2 minutes** of the hour; run 9's
+setting, steady state skipping two steps (logs: run/v9/speed/s7, driver s7/go7.sh):
+
+| Trainer | ms a step | SM busy (dmon) |
+|---|---|---|
+| vanilla (ana 55d87eb, = run 9's d4cafc4 trainer) | 846 | 55% |
+| + Muon batched | 850 | 45% |
+| + graphs (6 captured, 183 replayed in 20 steps) | 849 | 65% |
+| + graphs, `BEND_GEMM_NUMERICS=bf16` | 840 | 65% |
+
+So nothing moved the step, and that corrects §5: the GPU was never idle for want of launches. Profiled op by op
+(step 2 of the new trainer, each op timed alone): 7,146 ops, 886 ms of kernels against 849 ms unprofiled, so the
+kernels take the step:
+
+| Ops | Count | ms | |
+|---|---|---|---|
+| big products (TF32) | 2,096 | 434 | 75 TFLOP/s on average, the 8192-row ones ~90 (TF32's peak) |
+| GLA's small products (batched over 6,144) | 432 | 61 | 4.3 TFLOP/s |
+| Muon's products (batched) | 25 | 11 | 85 TFLOP/s (was ~21 ms in 1,035 products) |
+| fills (k0, zeroing tangents) | 157 | 44 | |
+| other einsums (maps, copies, softmax pieces) | 4,436 | 336 | a long tail: no kind over 25 ms |
+
+`bf16` here only sets cuBLAS's compute type: the operands stay F32 in the store, so the products barely change (1%).
+What twice as fast (≤ 423 ms here) needs, by size: the products' operands in BF16 (the 434 ms toward ~220; the
+user's call on numerics), and the einsums fused (380 ms of memory-bound passes toward ~150: maps into a product's
+epilogue, row kernels for the norms and softmax, a fused attention for the 3 softmax layers, GLA's chunk in one
+kernel). Both: ~0.44 s, about 1.9x. Without BF16: ~0.65 s, about 1.3x. Graphs stay in, off by default
+(`BEND_GRAPH=1`); the batched Muon stays on (fewer ops, the same bits on the CPU, 10 ms less GPU time).

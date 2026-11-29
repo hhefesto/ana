@@ -66,3 +66,4 @@ import ./Spec/Derivative.bend as SDerivative
 import ./Spec/Session.bend as SSession
 import ./Spec/Lanes.bend as SLanes
 import ./Dense/Kern.bend as DKern
+import ./Dense/Batch.bend as DBatch

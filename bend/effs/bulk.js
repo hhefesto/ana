@@ -62,6 +62,13 @@ io_eff(CID(bk.einsum), bk_einsum);
 io_eff(CID(bk.mm.q), bk_mm);
 io_eff(CID(bk.einsum.q), bk_einsum);
 io_eff(CID(bk.sync), function bk_sync(x) { return x; });
+// graphs: none in JS, every run plain
+io_eff(CID(bk.graph.open), function bk_graph_open(k, x) {
+  return io_tup(x, 0);
+});
+io_eff(CID(bk.graph.close), function bk_graph_close(k, mode, x) {
+  return io_tup(x, 1);
+});
 // the sequential einsum: declined (0), so Dense/Run.bend runs its slices
 io_eff(CID(bk.einsum.seq.q), function bk_einsum_seq_q(spec, ks, rev, x) {
   return io_tup(x, 0);

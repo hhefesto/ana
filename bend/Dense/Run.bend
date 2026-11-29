@@ -82,6 +82,43 @@ def run.q(ops: List<&2, P.Op>, s: Array<F32>) -> IO(Array<F32>):
 def run(ops: List<&2, P.Op>, s: Array<F32>) -> IO(Array<F32>):
   IO.bind(Array<F32>, Array<F32>, run.q(ops, s), (x: Array<F32>) => BI.bk.sync(x))
 
+# The program under key k (2026-11-28; bendbis's DESIGN.md, "ana's training
+# twice as fast"): run's meaning, its launches captured once on a GPU as one
+# CUDA graph and then replayed with one launch, Bend queuing nothing
+# (BulkIo.bend's bk.graph.open and bk.graph.close), with BEND_GRAPH=1 only:
+# on a 5090 it changed nothing (run 9's step, 849 ms against 850 ms; the
+# kernels bound the step, not their launches). A key is one program:
+# the trainer's zeroing, forward, backward and update have one each, and
+# its programs must not share one. On a CPU build every run is run's.
+
+# a capture that failed ran nothing: the ops queued again, plainly
+def graph.again(again: Bool, ops: List<&2, P.Op>, x: Array<F32>) -> IO(Array<F32>):
+  match again:
+    case True{}:
+      run.q(ops, x)
+    case False{}:
+      IO.pure(Array<F32>, x)
+
+def graph.closed(ops: List<&2, P.Op>, r: Array<F32> & U32) -> IO(Array<F32>):
+  (x, +done) = r
+  graph.again(U32.is_eq(done, 0), ops, x)
+
+def graph.queue(replayed: Bool, +k: U32, +mode: U32, +ops: List<&2, P.Op>, x: Array<F32>) -> IO(Array<F32>):
+  match replayed:
+    case True{}:
+      IO.pure(Array<F32>, x)
+    case False{}:
+      IO.bind(Array<F32>, Array<F32>, run.q(ops, x), (y: Array<F32>) =>
+        IO.bind(Array<F32> & U32, Array<F32>, BI.bk.graph.close(k, mode, y), (r: Array<F32> & U32) => graph.closed(ops, r)))
+
+def graph.opened(+k: U32, +ops: List<&2, P.Op>, r: Array<F32> & U32) -> IO(Array<F32>):
+  (x, +mode) = r
+  graph.queue(U32.is_eq(mode, 2), k, mode, ops, x)
+
+def run.k(+k: U32, +ops: List<&2, P.Op>, s: Array<F32>) -> IO(Array<F32>):
+  IO.bind(Array<F32> & U32, Array<F32>, BI.bk.graph.open(k, s), (r: Array<F32> & U32) =>
+    IO.bind(Array<F32>, Array<F32>, graph.opened(k, ops, r), (x: Array<F32>) => BI.bk.sync(x)))
+
 # each list of ops in turn
 def runs(xs: List<&2, List<&2, P.Op>>, s: Array<F32>) -> IO(Array<F32>):
   match xs:

@@ -91,6 +91,15 @@ static struct {
   double   ms, flop, ems;
 } FT = { .mu = PTHREAD_MUTEX_INITIALIZER, .prof = -1 };
 
+// What keeps a run of a program from being captured as a graph (bk.graph.open,
+// below): a kernel compiled, a tuning trial, the partials grown, an op on the
+// cores. A run that adds none queued every op on the device, as the next run
+// of the same ops will.
+static u64 FT_DIRTY;
+// the partials' generation: a graph captured with older partials (freed
+// since) is never replayed
+static u64 FT_PART_GEN;
+
 static void ft_sync(void) {
   if (FT.state > 0) {
     pthread_mutex_lock(&FT.mu);
@@ -160,6 +169,16 @@ static bool ft_open(void) {
     fprintf(stderr, "bend: cuBLAS unavailable (%s); Array.gemm runs as a"
       " loop on the CPU\n", lib ? "setup failed" : dlerror());
     return false;
+  }
+  // a workspace of its own (32 MiB), so cuBLAS allocates nothing while a
+  // graph is captured (bk.graph.open)
+  int (*work)(void*, void*, size_t) = (int (*)(void*, void*, size_t))dlsym(lib,
+    "cublasSetWorkspace_v2");
+  CUdeviceptr ws = 0;
+  if (work != NULL && cuMemAlloc(&ws, (size_t)32 << 20) == CUDA_SUCCESS) {
+    if (work(FT.h, (void*)(uintptr_t)ws, (size_t)32 << 20) != 0) {
+      cuMemFree(ws);
+    }
   }
   FT.state = 1;
   return true;
@@ -811,6 +830,7 @@ OUTLINE Term ft_gemm(Env e, u64 ta, u64 tb, u64 m, u64 n, u64 k, u64 nb,
     pthread_mutex_unlock(&FT.mu);
   } else {
     FT.loops += 1;
+    FT_DIRTY += 1;
     FT_WAIT();
 #endif
 #if DEVICE
@@ -1438,6 +1458,7 @@ static FtKern* ft_kern(const FtSpec* s) {
       return k;
     }
   }
+  FT_DIRTY += 1;
   u64   len = 0;
   char* src = ft_source(s, &len);
   char dir[1024];
@@ -1633,6 +1654,7 @@ static void ft_einsum_gpu(Env e, const FtSpec* s, Term x, void** gk, void** gt) 
     : trial ? (u32)tu->cand[tu->tried] : (u32)tu->best;
   double t0 = 0;
   if (trial) {
+    FT_DIRTY += 1;
     cuStreamSynchronize(FT.st);
     t0 = ft_now();
   }
@@ -1642,6 +1664,8 @@ static void ft_einsum_gpu(Env e, const FtSpec* s, Term x, void** gk, void** gt) 
     a.nsplit = (u32)(want < 1 ? 1 : want > 1024 ? 1024 : want);
     u64 np = nout * a.nsplit;
     if (np > FT_PART_N) {
+      FT_DIRTY    += 1;
+      FT_PART_GEN += 1;
       if (FT_PART != 0) {
         cuStreamSynchronize(FT.st);
         cuMemFree(FT_PART);
@@ -2515,6 +2539,7 @@ OUTLINE Term ft_einsum(Env e, Term spec, Term x) {
     pthread_mutex_unlock(&FT.mu);
   }
   if (!fast) {
+    FT_DIRTY += 1;
     FT_WAIT();
     ft_einsum_cpu(e, en, x);
   }
@@ -2727,6 +2752,172 @@ Term bk_sync_run(Env e, Term* f, IoWork* w) {
 
 static void __attribute__((constructor)) bk_sync_use(void) {
   io_eff(CID(bk.sync), bk_sync_run);
+}
+
+#endif
+
+// Graphs (BulkIo.bend's bk.graph.open and bk.graph.close, 2026-11-28;
+// bendbis's DESIGN.md, "ana's training twice as fast": the host's launches
+// gone). A program run again and again (the trainer's zeroing, forward,
+// backward and update, each with a key of its own) is captured once as a
+// CUDA graph, the very launches its ops make on the stream, and from then on
+// replayed with one launch while Bend queues nothing: the same kernels in the
+// same order on the same cells, so the same meaning. Captured only after a
+// run of the same key queued every op on the device and added nothing to
+// FT_DIRTY (so the captured run launches what that run did, with no wait in
+// between), and replayed only on the same store (its first cell's address).
+// A capture that fails answers 0: Run.bend queues the ops again, plainly.
+// Only with BEND_GRAPH=1; without it, with BEND_PROFILE, on a CPU build or
+// for a key over 63 every run is plain (mode 0).
+//
+// Measured on an RTX 5090 (2026-11-28, run 9's step, ana run/v9/speed/s7):
+// every program captured and replayed (6 captures, 183 replays in 20
+// steps), and the step took 849 ms against 850 ms plain. The ~7,100
+// launches a step were never the bound: queued launches already kept the
+// GPU fed, and its kernels take the step. So graphs stay off by default.
+// (The losses with and without graphs agree to ~1e-6, not bit for bit,
+// not explained yet. A likely cause, untested: the einsum tuner picks each
+// kernel's strategy by timing it, so two processes may sum in different
+// orders, graphs or not.)
+//
+// open(k, x) answers (x, mode): 0 queue the ops, then close; 1 the same,
+// being captured; 2 replayed already, queue nothing and do not close.
+// close(k, mode, x) answers (x, 1), or (x, 0) when the ops must be queued
+// again.
+
+#if !DEVICE && BEND_CUDA
+
+#define FT_GMAX 64
+
+static struct {
+  int         on;              // -1 unread, 0 off, 1 on
+  bool        clean[FT_GMAX];  // the key's last plain run added no dirt
+  CUgraphExec ex[FT_GMAX];
+  CUdeviceptr base[FT_GMAX];
+  u64         gen[FT_GMAX];
+  u64         d0[FT_GMAX];
+  u64         runs, caps, plays;
+} FG = { .on = -1 };
+
+static void ft_graph_report(void) {
+  fprintf(stderr, "bend graphs: %llu plain runs, %llu captured, %llu"
+    " replayed\n", (unsigned long long)FG.runs, (unsigned long long)FG.caps,
+    (unsigned long long)FG.plays);
+}
+
+static bool ft_graph_on(void) {
+  if (FG.on < 0) {
+    const char* g = getenv("BEND_GRAPH");
+    FG.on = g != NULL && strcmp(g, "1") == 0 ? 1 : 0;
+    if (FG.on) {
+      atexit(ft_graph_report);
+    }
+  }
+  return FG.on == 1;
+}
+
+static u32 ft_graph_open(Env e, u32 k, Term x) {
+  if (!ft_gpu || k >= FT_GMAX || ft_prof() > 0 || !ft_graph_on()) {
+    return 0;
+  }
+  u32 mode = 0;
+  pthread_mutex_lock(&FT.mu);
+  if (ft_open() && cuCtxSetCurrent(FT.ctx) == CUDA_SUCCESS) {
+    CUdeviceptr b = (CUdeviceptr)(uintptr_t)ft_cell(e.mem, x, 0);
+    if (FG.ex[k] != NULL && (FG.base[k] != b || FG.gen[k] != FT_PART_GEN)) {
+      // another store (the graph's cells are not its cells), or the
+      // partials it writes were freed
+      cuGraphExecDestroy(FG.ex[k]);
+      FG.ex[k]    = NULL;
+      FG.clean[k] = false;
+    }
+    if (FG.ex[k] != NULL) {
+      if (cuGraphLaunch(FG.ex[k], FT.st) != CUDA_SUCCESS) {
+        err_fail("device fault (graph launch)");
+      }
+      ft_busy  = true;
+      FG.plays += 1;
+      mode     = 2;
+    } else if (FG.clean[k]
+      && cuStreamBeginCapture(FT.st, CU_STREAM_CAPTURE_MODE_RELAXED)
+        == CUDA_SUCCESS) {
+      FG.base[k] = b;
+      FG.gen[k]  = FT_PART_GEN;
+      mode       = 1;
+    }
+    FG.d0[k] = FT_DIRTY;
+  }
+  pthread_mutex_unlock(&FT.mu);
+  return mode;
+}
+
+static u32 ft_graph_close(u32 k, u32 mode) {
+  if (!ft_gpu || k >= FT_GMAX || mode == 2) {
+    return 1;
+  }
+  if (mode == 0) {
+    FG.clean[k] = FT_DIRTY == FG.d0[k];
+    FG.runs    += 1;
+    return 1;
+  }
+  pthread_mutex_lock(&FT.mu);
+  CUgraph     g  = NULL;
+  CUgraphExec ex = NULL;
+  bool ok = cuCtxSetCurrent(FT.ctx) == CUDA_SUCCESS
+    && cuStreamEndCapture(FT.st, &g) == CUDA_SUCCESS && g != NULL
+    && FT_DIRTY == FG.d0[k]
+    && cuGraphInstantiateWithFlags(&ex, g, 0) == CUDA_SUCCESS;
+  if (g != NULL) {
+    cuGraphDestroy(g);
+  }
+  ok = ok && cuGraphLaunch(ex, FT.st) == CUDA_SUCCESS;
+  if (!ok) {
+    if (ex != NULL) {
+      cuGraphExecDestroy(ex);
+    }
+    FG.clean[k] = false;
+    pthread_mutex_unlock(&FT.mu);
+    fprintf(stderr, "bend: program %u not captured as a graph; its ops run"
+      " plainly\n", k);
+    return 0;
+  }
+  FG.ex[k] = ex;
+  ft_busy  = true;
+  FG.caps += 1;
+  pthread_mutex_unlock(&FT.mu);
+  return 1;
+}
+
+#endif
+
+#ifdef CID(bk.graph.open)
+
+Term bk_graph_open_run(Env e, Term* f, IoWork* w) {
+  u32 mode = 0;
+#if !DEVICE && BEND_CUDA
+  mode = ft_graph_open(e, (u32)f[0], f[1]);
+#endif
+  return io_tup(e, f[1], (Term)mode);
+}
+
+static void __attribute__((constructor)) bk_graph_open_use(void) {
+  io_eff(CID(bk.graph.open), bk_graph_open_run);
+}
+
+#endif
+
+#ifdef CID(bk.graph.close)
+
+Term bk_graph_close_run(Env e, Term* f, IoWork* w) {
+  u32 done = 1;
+#if !DEVICE && BEND_CUDA
+  done = ft_graph_close((u32)f[0], (u32)f[1]);
+#endif
+  return io_tup(e, f[2], (Term)done);
+}
+
+static void __attribute__((constructor)) bk_graph_close_use(void) {
+  io_eff(CID(bk.graph.close), bk_graph_close_run);
 }
 
 #endif

@@ -487,6 +487,18 @@
             ./kern +RTS --threads 4 -RTS
             touch $out
           '';
+          # Muon batched (Dense/Batch.bend, bendbis's K1, 2026-11-28): two
+          # small4 steps with the batched update against Step.bend's, every
+          # parameter and moment bit for bit (one chunk a shape, chunks of 2, of 3), as a
+          # kernel program too; runs and chunks as numbers (tests/batch.bend)
+          bend-batch = pkgs.runCommand "bend-batch" { nativeBuildInputs = [ (bendVerdictFor pkgs) ]; } ''
+            export HOME=$TMPDIR
+            cp -r ${bendSrc}/bend src
+            chmod -R u+w src
+            bend src/tests/batch.bend -o batch
+            ./batch +RTS --threads 4 -RTS
+            touch $out
+          '';
           # Bradley's category as a distance, measured on the code (Spec/Distance.bend
           # proves it for any model and log; tests/bradley.bend, 2026-11-17): the
           # training forward and the dense decoder charge every prediction the same

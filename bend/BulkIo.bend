@@ -66,6 +66,25 @@ def bk.sync(x: Array<F32>) -> IO(Array<F32>):
   import "./effs/bulk.c"
   import "./effs/bulk.js"
 
+# Graphs (2026-11-28): a program queued again and again, under a key of its
+# own (Dense/Run.bend's run.k), is captured on a GPU as one CUDA graph and
+# then replayed with one launch. bk.graph.open(k, x) answers a mode: 0 queue
+# the ops, then bk.graph.close; 1 the same, the launches being captured; 2
+# replayed already: queue nothing, close nothing. bk.graph.close(k, mode, x)
+# answers 1, or 0 when the ops must be queued again (a capture that failed:
+# nothing ran). Every mode leaves the store as queuing the ops would: a graph
+# is the launches the ops made, the same kernels on the same cells. Only
+# with BEND_GRAPH=1 (on a 5090 graphs changed nothing: run 9's step is
+# bound by its kernels, not by launching them); otherwise, on a CPU build
+# and in bulk.js mode 0 and 1: every run plain.
+def bk.graph.open(k: U32, x: Array<F32>) -> IO(Array<F32> & U32):
+  import "./effs/bulk.c"
+  import "./effs/bulk.js"
+
+def bk.graph.close(k: U32, mode: U32, x: Array<F32>) -> IO(Array<F32> & U32):
+  import "./effs/bulk.c"
+  import "./effs/bulk.js"
+
 # A sequential einsum (Dense/Op.bend's Seq), queued: the einsum's slices
 # along index ks one after the other (rev: the last first), each reading
 # the store the ones before it wrote. The GPU runs it as one kernel when

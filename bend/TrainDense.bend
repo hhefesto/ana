@@ -11,6 +11,7 @@ import ./Dense/Layout.bend as L
 import ./Dense/Op.bend as P
 import ./Dense/Run.bend as R
 import ./Dense/Step.bend as S
+import ./Dense/Batch.bend as Bt
 import ./Dense/Io.bend as Io
 import ./Dense/Ckpt.bend as Dk
 import ./Dense/Plan.bend as Pl
@@ -116,7 +117,7 @@ def SL.add(+l0: F32, r: Array<F32> & F32) -> Array<F32> & F32:
 
 def micro.back(+rn: Run, +l0: F32, r: Array<F32> & F32) -> IO(Array<F32> & F32):
   (s, +l) = r
-  IO.bind(Array<F32>, Array<F32> & F32, R.run(Run.bwd(rn), s), (x: Array<F32>) => IO.pure(Array<F32> & F32, (x, F32.add(l0, l))))
+  IO.bind(Array<F32>, Array<F32> & F32, R.run.k(2, Run.bwd(rn), s), (x: Array<F32>) => IO.pure(Array<F32> & F32, (x, F32.add(l0, l))))
 
 def put(mw: List<&2, List<&2, U32>>, +rn: Run, s: Array<F32>) -> Array<F32>:
   Io.put.windows(mw, s, L.Lay.tin(Run.ly(rn)), L.Lay.ttg(Run.ly(rn)), L.Lay.tw(Run.ly(rn)), L.Dm.t(Run.m(rn)))
@@ -137,9 +138,15 @@ def put.train(mw: List<&2, List<&2, U32>>, +rn: Run, s: Array<F32>) -> Array<F32
 def run.get1(ops: List<&2, P.Op>, +at: U32, s: Array<F32>) -> IO(Array<F32> & F32):
   IO.bind(Array<F32>, Array<F32> & F32, R.run(ops, s), (x: Array<F32>) => IO.pure(Array<F32> & F32, Io.get1(x, at)))
 
+# the same, the program under key k (Dense/Run.bend's run.k: with
+# BEND_GRAPH=1, one CUDA graph, replayed): the training's programs, one key
+# each (0 zeroing, 1 forward, 2 backward, 3 update)
+def run.get1.k(+k: U32, +ops: List<&2, P.Op>, +at: U32, s: Array<F32>) -> IO(Array<F32> & F32):
+  IO.bind(Array<F32>, Array<F32> & F32, R.run.k(k, ops, s), (x: Array<F32>) => IO.pure(Array<F32> & F32, Io.get1(x, at)))
+
 def micro.one(mw: List<&2, List<&2, U32>>, +rn: Run, r: Array<F32> & F32) -> IO(Array<F32> & F32):
   (s, +l0) = r
-  IO.bind(Array<F32> & F32, Array<F32> & F32, run.get1(Run.fwd(rn), L.Lay.lmean(Run.ly(rn)), put.train(mw, rn, s)),
+  IO.bind(Array<F32> & F32, Array<F32> & F32, run.get1.k(1, Run.fwd(rn), L.Lay.lmean(Run.ly(rn)), put.train(mw, rn, s)),
     (x: Array<F32> & F32) => micro.back(rn, l0, x))
 
 # forward then backward over each micro-batch; the losses summed
@@ -222,7 +229,7 @@ def hyper(+hp: Hp, +ly: L.Lay, +lr: F32, +step: Nat, s: Array<F32>) -> Array<F32
 def step.fin(+rn: Run, +hp: Hp, +lr: F32, +step: Nat, +k: F32, r: Array<F32> & F32) -> IO(Array<F32> & F32 & F32):
   (s, +l) = r
   +ly = Run.ly(rn)
-  IO.bind(Array<F32> & F32, Array<F32> & F32 & F32, run.get1(Run.upd(rn), L.Lay.gnorm(ly), hyper(hp, ly, lr, step, s)),
+  IO.bind(Array<F32> & F32, Array<F32> & F32 & F32, run.get1.k(3, Run.upd(rn), L.Lay.gnorm(ly), hyper(hp, ly, lr, step, s)),
     (x: Array<F32> & F32) => IO.pure(Array<F32> & F32 & F32, Out.fin(F32.div(l, k), x)))
 
 # one optimizer step: zero the gradients, accumulate the micro-batches,
@@ -231,13 +238,13 @@ def train.step(+rn: Run, +hp: Hp, bw: List<&2, List<&2, U32>>, +lr: F32, +step: 
   +ms = micros(Hp.mb(hp), bw)
   +k = F32.from_nat(List.length(&2, List<&2, List<&2, U32>>, ms))
   do IO<Array<F32> & F32 & F32>:
-    s1 : Array<F32> <- R.run(S.zero.grads(Run.ly(rn)), s)
+    s1 : Array<F32> <- R.run.k(0, S.zero.grads(Run.ly(rn)), s)
     r : Array<F32> & F32 <- micro.go(ms, rn, (s1, 0.0))
     step.fin(rn, hp, lr, step, k, r)
 
 def valid.one(mw: List<&2, List<&2, U32>>, +rn: Run, r: Array<F32> & F32) -> IO(Array<F32> & F32):
   (s, +l0) = r
-  IO.bind(Array<F32> & F32, Array<F32> & F32, run.get1(Run.fwd(rn), L.Lay.lmean(Run.ly(rn)), put(mw, rn, s)),
+  IO.bind(Array<F32> & F32, Array<F32> & F32, run.get1.k(1, Run.fwd(rn), L.Lay.lmean(Run.ly(rn)), put(mw, rn, s)),
     (x: Array<F32> & F32) => IO.pure(Array<F32> & F32, SL.add(l0, x)))
 
 # validation: the mean loss over whole micro-batches of the windows
@@ -481,7 +488,7 @@ def run(+c: C.Config, +tok: Tr.Tok, +text: List<&2, U32>, +hp: Hp, +muon: Bool, 
   +m = L.Dm.of.cc(c, Hp.mb(hp), U32.from_nat(chunk))
   +ly = L.Lay.of(c, m)
   +rn = {Run{m, ly, S.fwd(m, ly), S.bwd(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp))))),
-            S.update(muon, ly, S.Hy{Hp.b1(hp), Hp.b2(hp), Hp.eps(hp), wd, mu}, m, clip), Ms.MsOff{}} : Run}
+            Bt.update(muon, ly, S.Hy{Hp.b1(hp), Hp.b2(hp), Hp.eps(hp), wd, mu}, m, clip), Ms.MsOff{}} : Run}
   +scale = bpb.scale(Tr.Tok.b(tok), vw)
   do IO<Unit>:
     micro.check(Hp.batch(hp), Hp.mb(hp))
@@ -765,7 +772,7 @@ def run.hot.mk(+c: C.Config, +tok: Tr.Tok, +plan: List<&2, U32>, +hp: Hp, +muon:
   +m = L.Dm.of.cc(c, Hp.mb(hp), U32.from_nat(chunk))
   +ly = L.Lay.of(c, m)
   +rn = {Run{m, ly, S.fwd(m, ly), S.bwd(m, ly, F32.div(1.0, F32.from_nat(Nat.div(Hp.batch(hp), Hp.mb(hp))))),
-            S.update(muon, ly, S.Hy{Hp.b1(hp), Hp.b2(hp), Hp.eps(hp), wd, mu}, m, clip), mk} : Run}
+            Bt.update(muon, ly, S.Hy{Hp.b1(hp), Hp.b2(hp), Hp.eps(hp), wd, mu}, m, clip), mk} : Run}
   +step0 = Dk.Src.step(Hs.src(hs))
   +ss = Pl.remaining(Pl.shift(Pl.parse(plan), Hs.base(hs)), step0)
   do IO<Unit>:

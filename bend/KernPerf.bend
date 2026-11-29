@@ -4,13 +4,14 @@ import ./Dense/Op.bend as P
 import ./Dense/Kern.bend as K
 import ./Dense/Layout.bend as L
 import ./Dense/Step.bend as S
+import ./Dense/Batch.bend as Bt
 import ./Train.bend as Tr
 
 # kern-perf: one training step's programs (Perf.bend's census) compiled
 # into kernel programs (Dense/Kern.bend), counted: for each phase, its ops,
 # the launches after fusing, how many launches are fused groups and how
 # many ops they hold. A step runs zero once, fwd and bwd once a micro-batch,
-# upd once (Perf.bend).
+# upd once (Perf.bend); upd.batched is Dense/Batch.bend's update (K1).
 #   kern-perf [PRESET] [MICRO] [CHUNK]   (fp100m 4 16: run 9's setting)
 
 def tab(xs: List<String>) -> String:
@@ -39,6 +40,7 @@ def census(+c: C.Config, +mb: Nat, +cc: Nat) -> IO(Unit):
     phase(len, "fwd", S.fwd(m, ly))
     phase(len, "bwd", S.bwd(m, ly, k))
     phase(len, "upd", S.update(True{}, ly, h, m, 1.0))
+    phase(len, "upd.batched", Bt.update(True{}, ly, h, m, 1.0))
 
 def nat.of(+s: String, +d: Nat) -> Nat:
   Tr.nat.or(s, d)
