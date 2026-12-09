@@ -47,3 +47,8 @@ run/v5/clean/mixgo6ff.sh
 run/v5/clean/mixgo6.sh
 run/v5/clean/mugen6.sh
 run/v5/clean/recheck180.sh
+
+# 2026-12-09: bend/gpu/measure.sh, the on-box stages bend/gpu/Measure.bend runs
+# (build loop, the start-up probe's /proc sampling, timing). Its loops are
+# logic: they move into Measure.bend (one fixed command line a stage) next.
+bend/gpu/measure.sh

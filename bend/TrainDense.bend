@@ -23,6 +23,7 @@ import ./Evaluate.bend as Ev
 import ./Tokenizer.bend as Tk
 import ./Clock.bend as Ck
 import ./Mask.bend as Ms
+import ./BulkIo.bend as BI
 
 # train, dense: master's trainer on the Bend2 port at GPU speed. The same
 # environment and log as Train.bend (the tree trainer, kept as the
@@ -469,6 +470,13 @@ def store.check.if(ok: Bool, +floats: Nat, +mb: Nat) -> IO(Unit):
 def store.check(+c: C.Config, +mb: Nat, +chunk: Nat) -> IO(Unit):
   store.check.if(L.Lay.fits(c, mb, chunk), L.Lay.floats(c, mb, chunk), mb)
 
+# The store, every cell 0.0: Array.new(F32, Lay.depth, 0.0), zeroed by the
+# device that runs the steps (BulkIo.bend bk.zeros, 2026-12-09: on a GPU
+# Array.new's writes from the CPU went through the driver's fault handler
+# page by page, 2^31 cells at run 9's size, before step 1).
+def store.new(+ly: L.Lay) -> IO(Array<F32>):
+  BI.bk.zeros(U32.from_nat(L.Lay.depth(ly)))
+
 # the micro-batches of a step are whole: a micro-batch that does not divide
 # the batch would silently drop the windows past the last whole one
 def micro.check.if(ok: Bool, +batch: Nat, +mb: Nat) -> IO(Unit):
@@ -504,8 +512,9 @@ def run(+c: C.Config, +tok: Tr.Tok, +text: List<&2, U32>, +hp: Hp, +muon: Bool, 
     say("train (dense): " ++ C.Config.model_id(c))
     say("tokenizer " ++ Tr.Tok.id(tok) ++ "; " ++ Nat.show(nw) ++ " training windows, " ++ Nat.show(List.length(&2, List<&2, U32>, vw))
       ++ " validation windows; micro-batch " ++ Nat.show(Hp.mb(hp)) ++ ", store " ++ U32.show(L.Lay.total(ly)) ++ " floats")
+    s0 : Array<F32> <- store.new(ly)
     r0 : Array<F32> & St <- report.valid(True{}, rn, hp, vw, 0n, scale, steps, St.init(),
-      Io.put(K.Weights.flat(I.init(c)), Array.new(F32, L.Lay.depth(ly), 0.0), 0))
+      Io.put(K.Weights.flat(I.init(c)), s0, 0))
     r1 : Array<F32> & St <- loop(steps, rn, hp, train, Nat.max(nw, 1n), vw, scale, 0n, r0)
     finish(c, tok, steps, out, rn, r1)
 
@@ -1087,7 +1096,8 @@ def start.hot.man(+init: String, +tokf: String, +steps_s: String, +batch_s: Stri
   do IO<Unit>:
     micro.check(batch, mb)
     store.check(c, mb, chunk)
-    r : Array<F32> & Dk.Src <- Dk.load(init, man, h, Tr.Tok.id(tok), ly, m, Array.new(F32, L.Lay.depth(ly), 0.0))
+    s0 : Array<F32> <- store.new(ly)
+    r : Array<F32> & Dk.Src <- Dk.load(init, man, h, Tr.Tok.id(tok), ly, m, s0)
     +t1 : Nat <- IO.now()
     say("loaded " ++ init ++ " (" ++ Nat.show(Nat.sub(t1, t0)) ++ " ms)")
     +nx : String <- Tr.env("TRAIN_NEXT", "")
@@ -1149,11 +1159,12 @@ def start.plan(+tokf: String, +pre: String, +steps_s: String, +batch_s: String, 
     store.check(c, mb, chunk)
     say("train (dense, plan start): " ++ C.Config.model_id(c) ++ "; " ++ Nat.show(total) ++ " global steps at batch "
       ++ Nat.show(batch) ++ " on " ++ Pl.identity(plan))
+    s0 : Array<F32> <- store.new(ly)
     run.hot(c, tok, plan,
       Hp{lr, warm, total, batch, Tr.nat.or(every_s, 0n), mb, clip, Nat.mul(batch, C.Config.ctx(c)), 0.9, 0.999, 1.0e-8},
       muon, mu, clip, wd,
       Hs{src, out, Tr.nat.or(save_s, 1000n), Nat.min(Tr.nat.or(steps_s, total), total), dir, size, Tr.nat.or(evals_s, 256n), tok, C.Config.ctx(c), 0n},
-      chunk, Io.put(K.Weights.flat(I.init(c)), Array.new(F32, L.Lay.depth(ly), 0.0), 0))
+      chunk, Io.put(K.Weights.flat(I.init(c)), s0, 0))
 
 def or.str(empty: Bool, +s: String, +d: String) -> String:
   match empty:

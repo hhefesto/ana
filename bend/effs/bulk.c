@@ -907,6 +907,21 @@ static void ft_gemm_cpu(Env e, u32 ta, u32 tb, u32 m, u32 n, u32 k, u32 nb,
 
 #endif
 
+// No two outputs of a batched gemm share a cell (so cuBLAS, which writes
+// them in any order, gives each its own sum): row i, column j of batch b is
+// cell b*sc + i*ldc + j (j < n). Apart when the batches are whole blocks one
+// after another (sc >= (m-1)*ldc + n), or side by side inside each row
+// (n <= sc and (nb-1)*sc + n <= ldc: the heads of an attention layer, a
+// window's rows holding every head's columns in turn). Until 2026-12-09 only
+// the first was taken, and the softmax layers' products of 50e4902
+// (2048x64x2048 x12, heads side by side) ran as ft_gemm_cpu from the GPU's
+// memory: 30 s each, run 9's trainer still before step 1 after 7 minutes on
+// a rented RTX 4060 Ti (BEND_PROFILE=2, 12-09).
+static __attribute__((unused)) bool ft_gemm_apart(u32 m, u32 n, u32 nb, u32 ldc, u32 sc) {
+  return nb == 1 || (u64)sc >= ((u64)m - 1) * ldc + n
+    || (n <= sc && (u64)(nb - 1) * sc + n <= ldc);
+}
+
 OUTLINE Term ft_gemm(Env e, u64 ta, u64 tb, u64 m, u64 n, u64 k, u64 nb,
   u64 alpha, Term a, u64 ao, u64 lda, u64 sa, Term b, u64 bo, u64 ldb,
   u64 sb, u64 beta, Term c, u64 co, u64 ldc, u64 sc) {
@@ -922,7 +937,7 @@ OUTLINE Term ft_gemm(Env e, u64 ta, u64 tb, u64 m, u64 n, u64 k, u64 nb,
     && ft_fits(b, tb_ ? n_ : k_, tb_ ? k_ : n_, (u32)bo, (u32)ldb,
       (u32)sb, nb_)
     && ft_fits(c, m_, n_, (u32)co, (u32)ldc, (u32)sc, nb_)
-    && (nb_ == 1 || (u64)(u32)sc >= ((u64)m_ - 1) * (u32)ldc + n_);
+    && ft_gemm_apart(m_, n_, nb_, (u32)ldc, (u32)sc);
   if (fast) {
     pthread_mutex_lock(&FT.mu);
     fast = ft_open() && cuCtxSetCurrent(FT.ctx) == CUDA_SUCCESS;
@@ -2880,6 +2895,50 @@ static void __attribute__((constructor)) bk_einsum_seq_q_use(void) {
 
 #endif
 
+#ifdef CID(bk.zeros)
+
+// A fresh Array<F32> of 2^d cells, every one 0.0: Array.new(F32, d, 0.0)'s
+// value (2026-12-09). Array.new writes each cell from the CPU, and a GPU
+// build's heap is CUDA managed memory whose preferred location is the GPU
+// (upstream's gpu_map), so every 4 KiB page the CPU touches first is a fault
+// the driver services: run 9's store (2^31 cells, 8 GiB) is about 2.1
+// million of them before step 1 (on olimpo's CPU the start-up touches 2.8
+// million pages in 12 s), the suspect for the trainers that sat on one core
+// with the GPU idle for 7 minutes (11-29). Here the device that will use the
+// store writes the zeros, so its pages are made where they stay
+// (cuMemsetD32 on the bulk stream); a CPU build, or one without cuBLAS,
+// memsets them. A depth past 31 is Array.new's error (ERR_ARRS, depth 0).
+Term bk_zeros_run(Env e, Term* f, IoWork* w) {
+  u32 d = (u32)f[0];
+  FT_WAIT();
+  if (d > 31) {
+    err_post(e.mem, ERR_ARRS);
+    d = 0;
+  }
+  u64 loc = heap_alloc(e, blk_wcls(false, d));
+  if (err_seen(e.mem)) {
+    return term_blk(0, 0, loc);
+  }
+  u64 cells = 1ull << d;
+#if BEND_CUDA
+  if (ft_gpu && ft_open() && cuCtxSetCurrent(FT.ctx) == CUDA_SUCCESS) {
+    if (cuMemsetD32Async((CUdeviceptr)(uintptr_t)(e.mem + loc), 0, (size_t)cells, FT.st) != CUDA_SUCCESS
+      || cuStreamSynchronize(FT.st) != CUDA_SUCCESS) {
+      err_fail("bk.zeros: the device memset failed");
+    }
+    return term_blk(false, d, loc);
+  }
+#endif
+  memset((void*)(e.mem + loc), 0, 4 * (size_t)cells);
+  return term_blk(false, d, loc);
+}
+
+static void __attribute__((constructor)) bk_zeros_use(void) {
+  io_eff(CID(bk.zeros), bk_zeros_run);
+}
+
+#endif
+
 #ifdef CID(bk.sync)
 
 Term bk_sync_run(Env e, Term* f, IoWork* w) {
@@ -3059,13 +3118,47 @@ static void __attribute__((constructor)) bk_graph_close_use(void) {
 
 #endif
 
+#if BEND_CUDA
+
+// k cells of x from x[at] on (indices wrapping as ft_cell's do) to or from
+// the host's u, through the device's copy engine (2026-12-09): a GPU build's
+// store lives on the GPU (bk.zeros makes its pages there), and the CPU
+// reading or writing it cell by cell would move it page by page through the
+// driver's fault handler (a checkpoint's 1.4 GiB of cells, every save and
+// every load). False when the device is not in use: the caller loops on
+// the CPU.
+static __attribute__((unused)) bool ft_cells_copy(DEV u64* H, Term x, u32 at, u32* u, u64 k, bool to_dev) {
+  if (!ft_gpu || !ft_open() || cuCtxSetCurrent(FT.ctx) != CUDA_SUCCESS) {
+    return false;
+  }
+  u64 cap = 1ull << blk_cls(x);
+  DEV u32a* base = blk_ptr(H, blk_loc(H, x), 0);
+  for (u64 i = 0; i < k;) {
+    u64 c = ((u64)at + i) & (cap - 1);
+    u64 run = cap - c < k - i ? cap - c : k - i;
+    CUdeviceptr d = (CUdeviceptr)(uintptr_t)(base + c);
+    CUresult r = to_dev ? cuMemcpyHtoDAsync(d, u + i, 4 * (size_t)run, FT.st)
+      : cuMemcpyDtoHAsync(u + i, d, 4 * (size_t)run, FT.st);
+    if (r != CUDA_SUCCESS) {
+      err_fail("bulk: a store copy failed");
+    }
+    i += run;
+  }
+  if (cuStreamSynchronize(FT.st) != CUDA_SUCCESS) {
+    err_fail("device fault");
+  }
+  return true;
+}
+
+#endif
+
 #ifdef CID(bk.read_f32be)
 
 // n big-endian f32 at byte off of the file, into x[at], x[at+1], ...
 // (indices wrap, as Array.set's do), read with pread so the file's own
 // position stays; the array is written in place, so no F32 is ever a
 // Bend term on the way. A short read is EIO; the cells past it keep
-// their values.
+// their values. On a GPU the cells go in by the copy engine (ft_cells_copy).
 Term bk_read_f32be_run(Env e, Term* f, IoWork* w) {
   int  fd  = (int)io_hand_v(f[0]);
   u64  off = (u64)(u32)f[1];
@@ -3076,6 +3169,7 @@ Term bk_read_f32be_run(Env e, Term* f, IoWork* w) {
   FT_WAIT();
   enum { CH = 1 << 20 };
   uint8_t* b = io_mem(malloc(4 * (size_t)CH));
+  u32*     u = io_mem(malloc(4 * (size_t)CH));
   for (u64 i = 0; i < n && code == 0;) {
     u64     k = n - i < CH ? n - i : CH;
     ssize_t r = pread(fd, b, 4 * k, (off_t)(off + 4 * i));
@@ -3086,12 +3180,19 @@ Term bk_read_f32be_run(Env e, Term* f, IoWork* w) {
     } else {
       for (u64 j = 0; j < k; j += 1) {
         const uint8_t* p = b + 4 * j;
-        *ft_cell(e.mem, x, at + (u32)(i + j)) = ((u32)p[0] << 24)
-          | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+        u[j] = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+      }
+      bool dev = false;
+#if BEND_CUDA
+      dev = ft_cells_copy(e.mem, x, at + (u32)i, u, k, true);
+#endif
+      for (u64 j = 0; !dev && j < k; j += 1) {
+        *ft_cell(e.mem, x, at + (u32)(i + j)) = u[j];
       }
       i += k;
     }
   }
+  free(u);
   free(b);
   Term r = code != 0 ? io_fail(e, code, NULL)
     : io_done(e, term_pak(CID(Unit), 0));
@@ -3107,7 +3208,8 @@ static void __attribute__((constructor)) bk_read_f32be_use(void) {
 #ifdef CID(bk.write_f32be)
 
 // x[at], ..., x[at+n-1] (indices wrap) as big-endian f32, written at the
-// file's position, the array handed back unchanged.
+// file's position, the array handed back unchanged. On a GPU the cells come
+// out by the copy engine (ft_cells_copy).
 Term bk_write_f32be_run(Env e, Term* f, IoWork* w) {
   int  fd = (int)io_hand_v(f[0]);
   u64  n  = (u64)(u32)f[1];
@@ -3117,10 +3219,15 @@ Term bk_write_f32be_run(Env e, Term* f, IoWork* w) {
   FT_WAIT();
   enum { CH = 1 << 20 };
   uint8_t* b = io_mem(malloc(4 * (size_t)CH));
+  u32*     u = io_mem(malloc(4 * (size_t)CH));
   for (u64 i = 0; i < n && code == 0;) {
     u64 k = n - i < CH ? n - i : CH;
+    bool dev = false;
+#if BEND_CUDA
+    dev = ft_cells_copy(e.mem, x, at + (u32)i, u, k, false);
+#endif
     for (u64 j = 0; j < k; j += 1) {
-      u32      v = (u32)*ft_cell(e.mem, x, at + (u32)(i + j));
+      u32      v = dev ? u[j] : (u32)*ft_cell(e.mem, x, at + (u32)(i + j));
       uint8_t* p = b + 4 * j;
       p[0] = (uint8_t)(v >> 24);
       p[1] = (uint8_t)(v >> 16);
@@ -3137,6 +3244,7 @@ Term bk_write_f32be_run(Env e, Term* f, IoWork* w) {
     }
     i += k;
   }
+  free(u);
   free(b);
   Term r = code != 0 ? io_fail(e, code, NULL)
     : io_done(e, term_pak(CID(Unit), 0));

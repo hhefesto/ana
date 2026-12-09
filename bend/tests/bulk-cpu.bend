@@ -108,11 +108,31 @@ def bc.parallel(+by: Bool, +seed: U32) -> IO(Unit):
       bc.big(seed), 3, 263, 0, bc.big(seed), 7, 269, 0, F32.neg(0.25), bc.arr(seed), 5, 257, 0)
     bc.print.got(r)
 
+# A fresh store (2026-12-09): bk.zeros(d) is Array.new(F32, d, 0.0), every
+# cell's bits, at depth 0 and past a word, then written and read back.
+def bc.zeros.of(by: Bool, +d: Nat) -> IO(Array<F32>):
+  match by:
+    case True{}:
+      IO.pure(Array<F32>, Array.new(F32, d, 0.0))
+    case False{}:
+      BI.bk.zeros(U32.from_nat(d))
+
+def bc.zeros(+by: Bool, +d: Nat) -> IO(Unit):
+  do IO<Unit>:
+    a : Array<F32> <- bc.zeros.of(by, d)
+    bc.print(a)
+    b : Array<F32> <- bc.zeros.of(by, d)
+    bc.print(Array.set(F32, Array.set(F32, b, 0, 1.5), U32.sub(U32.shln(1, d), 1), F32.neg(2.0)))
+
 def bc.all(+by: Bool) -> IO(Unit):
   do IO<Unit>:
     bc.cases(by, 48n, 20261005)
     bc.special(by)
     bc.parallel(by, 20261006)
+    bc.zeros(by, 0n)
+    bc.zeros(by, 1n)
+    bc.zeros(by, 5n)
+    bc.zeros(by, 12n)
 
 def main() -> IO(Unit):
   do IO<Unit>:

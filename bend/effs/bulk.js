@@ -62,6 +62,9 @@ io_eff(CID(bk.einsum), bk_einsum);
 io_eff(CID(bk.mm.q), bk_mm);
 io_eff(CID(bk.einsum.q), bk_einsum);
 io_eff(CID(bk.sync), function bk_sync(x) { return x; });
+
+// a fresh store of 2^d cells, every one 0 (Array.new(F32, d, 0.0))
+io_eff(CID(bk.zeros), function bk_zeros(d) { return new Array(2 ** d).fill(0); });
 // graphs: none in JS, every run plain
 io_eff(CID(bk.graph.open), function bk_graph_open(k, x) {
   return io_tup(x, 0);

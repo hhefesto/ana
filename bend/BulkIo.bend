@@ -66,6 +66,17 @@ def bk.sync(x: Array<F32>) -> IO(Array<F32>):
   import "./effs/bulk.c"
   import "./effs/bulk.js"
 
+# A fresh store of 2^d cells, every one 0.0: Array.new(F32, d, 0.0), with
+# the zeros written by the device that will use it (2026-12-09). On a GPU
+# the heap is managed memory that prefers the GPU, and Array.new's writes
+# from the CPU made run 9's 8 GiB store page by page through the driver's
+# fault handler before step 1; here a GPU build zeroes it on the device and
+# a CPU build with memset (effs/bulk.c bk_zeros_run). tests/bulk-cpu.bend
+# holds it to Array.new, cell for cell.
+def bk.zeros(d: U32) -> IO(Array<F32>):
+  import "./effs/bulk.c"
+  import "./effs/bulk.js"
+
 # Graphs (2026-11-28): a program queued again and again, under a key of its
 # own (Dense/Run.bend's run.k), is captured on a GPU as one CUDA graph and
 # then replayed with one launch. bk.graph.open(k, x) answers a mode: 0 queue

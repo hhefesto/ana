@@ -9,6 +9,7 @@ import ./Layout.bend as L
 import ./Model.bend as M
 import ./Ckpt.bend as Dk
 import ./Io.bend as Io
+import ../BulkIo.bend as BI
 
 # The decode step on the dense store: Model.bend's `decode` (the meaning:
 # one token at a position, the layers' recurrent states in, the logits and
@@ -531,6 +532,12 @@ def dd.of(+c: C.Config) -> Dd:
 def dd.new(+k: Dd) -> Array<F32>:
   Array.new(F32, dd.depth(k), 0.0)
 
+# dd.new's store, zeroed by the device that decodes (BulkIo.bend bk.zeros,
+# 2026-12-09): on a GPU the CPU's writes would make it page by page
+# through the driver's fault handler
+def dd.new.io(+k: Dd) -> IO(Array<F32>):
+  BI.bk.zeros(U32.from_nat(dd.depth(k)))
+
 # every layer's state back to 0 (a fresh episode on loaded weights)
 def dd.reset(+k: Dd, s: Array<F32>) -> IO(Array<F32>):
   match k:
@@ -696,4 +703,5 @@ def dd.load(+path: String, +man: K.Manifest, +h: Nat, +k: Dd) -> IO(Array<F32> &
     u3 : Unit <- Dk.fail.if(K.check(C.Config.tied(K.Manifest.cfg(man)), "the dense decoder needs a tied head", ""))
     f : File <- IO.try(File, File.open(path, "r"))
     r : File & List<&2, List<&2, U32>> <- Dk.ats([Dk.Rg{hu, 8}, Dk.Rg{Dk.Off.stp(o), 16}], (f, Nil{}))
-    dd.load.got(p, o, r, dd.new(k))
+    s0 : Array<F32> <- dd.new.io(k)
+    dd.load.got(p, o, r, s0)

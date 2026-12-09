@@ -44,7 +44,10 @@ import ./Combine.bend as C
 #       TEMPERATURE=0 and TOKENIZER_FILE=weights/code32k.bpe, PROCS (3) at a
 #       time; FORMAT 1 asks
 #       repairs with prompt1 (run 1), 2 with prompt; K: only the first K
-#       prompts of each language and shape. The term is the output after the
+#       prompts of each language and shape. GEN_BIN names another generator,
+#       and GEN_GPU (a heap size) runs it +RTS --gpu GEN_GPU -RTS instead of
+#       on THREADS threads (2026-12-09: E1 on a rented GPU with
+#       bend/gpu/GenerateGpu.bend). The term is the output after the
 #       prompt up to the first ``` (all of it when there is none: not closed;
 #       nothing when the output does not hold the prompt). Writes
 #       DIR/results.nul (each answer added as it finishes, then all of them in
@@ -930,6 +933,13 @@ def ev.q.nth(qs: List<&2, EvQ>, +i: Nat) -> EvQ:
 def ev.gen.bin() -> String:
   "run/gcroot-bend-generate/bin/bend-generate"
 
+# the generator's runtime flags: GEN_GPU (a heap size, e.g. 4GB) runs it on
+# the GPU (`+RTS --gpu GEN_GPU -RTS`: a GPU build, bend/gpu/GenerateGpu.bend,
+# 2026-12-09), else THREADS CPU threads
+def ev.gen.rts(+gpu: String, +threads: String) -> List<&2, String>:
+  Bool.pick(List<&2, String>, String.is_empty(gpu), {["+RTS", "--threads", threads, "-RTS"] : List<&2, String>},
+    {["+RTS", "--gpu", gpu, "-RTS"] : List<&2, String>})
+
 def ev.q.l.str(+q: EvQ) -> String:
   match q:
     case EvQ{id, l, u, s, p, p1, r}:
@@ -945,13 +955,13 @@ def ev.tokens.of(+q: EvQ, +tokens: String, ls: List<&2, String>, per: List<&2, S
     case _ _:
       tokens
 
-def ev.jobs(qs: List<&2, EvQ>, +i: Nat, +fmt1: Bool, +ckpt: String, +tokens: String, +per: List<&2, String>, +threads: String) -> List<&2, C.CbJob>:
+def ev.jobs(qs: List<&2, EvQ>, +i: Nat, +fmt1: Bool, +ckpt: String, +tokens: String, +per: List<&2, String>, +bin: String, +rts: List<&2, String>) -> List<&2, C.CbJob>:
   match qs:
     case Nil{}:
       Nil{}
     case +q <> more:
       +env = {["CKPT=" ++ ckpt, "PROMPT=" ++ S.str(ev.asked(fmt1, q)), "TOKENS=" ++ ev.tokens.of(q, tokens, ev.langs(), per), "TEMPERATURE=0", "TOKENIZER_FILE=weights/code32k.bpe"] : List<&2, String>}
-      C.CbJob{i, env, ev.gen.bin(), {["+RTS", "--threads", threads, "-RTS"] : List<&2, String>}} <> ev.jobs(more, 1n+i, fmt1, ckpt, tokens, per, threads)
+      C.CbJob{i, env, bin, rts} <> ev.jobs(more, 1n+i, fmt1, ckpt, tokens, per, bin, rts)
 
 # tenths of a second, rounded
 def ev.secs(+ms: Nat) -> String:
@@ -1044,11 +1054,13 @@ def ev.gen.run(+ckpt: String, +dir: String, +fmt1: Bool, +k: Nat) -> IO(Unit):
     +tb : String <- S.env("TOKENS_BEND", "")
     +threads : String <- S.env("THREADS", "5")
     +procs : Nat <- S.env.nat("PROCS", 3n)
+    +bin : String <- S.env("GEN_BIN", ev.gen.bin())
+    +gpu : String <- S.env("GEN_GPU", "")
     S.mkdir(dir)
     S.write(dir ++ "/results.nul", Nil{})
     S.write(dir ++ "/raw.nul", Nil{})
     Ck.log("gen: " ++ Nat.show(List.length(&2, EvQ, qs)) ++ " prompts of " ++ es ++ ", " ++ Nat.show(procs) ++ " at a time")
-    p : C.CbPool <- C.cb.pool.open(procs, ev.jobs(qs, 0n, fmt1, ckpt, tokens, [th, ta, tl, tn, tb], threads))
+    p : C.CbPool <- C.cb.pool.open(procs, ev.jobs(qs, 0n, fmt1, ckpt, tokens, [th, ta, tl, tn, tb], bin, ev.gen.rts(gpu, threads)))
     ev.gen.fin(List.length(&2, EvQ, qs), qs, fmt1, dir, C.cb.pool.res(p))
 
 def ev.usage() -> IO(Unit):
