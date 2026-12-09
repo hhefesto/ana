@@ -29,9 +29,7 @@ CHECK, and TrainDense.bend -o BIN a trainer whose dense-identity run (6
 steps, AdamW and Muon) writes 2.0.39's checkpoints and logs byte for byte.
 Not run: `nix flake check` with the override (its builds would run bendbis
 on all 16 cores, past the thread budget olimpo has for this work).
-Earlier, evaluated (`nix eval` of bend-train-dense with the override),
-not built with nix: building bendbis is clang -O3 on a 44 MB C file, which
-waits on the user's OK for olimpo's memory. The same wrapper over a local
+The same wrapper over a local
 build of the same tree (bendbis d610031) gave, on olimpo:
 
 | what | bendbis ana-fit | bend 2.0.39 |
