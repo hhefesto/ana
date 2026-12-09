@@ -40,4 +40,5 @@ build of the same tree (bendbis d610031) gave, on olimpo:
 
 So the pin is not yet "nothing lost": runs (`bend FILE`) are far slower,
 the three biggest checks are 1.15-1.32 times slower, and emitting C is
-about 15 times slower (TrainDense.bend: 66 s against 4.2 s).
+about 7 times slower than 2.0.39 (TrainDense.bend -o X.c: 65.8 s against
+9.2 s; upstream 0e2f38f7 takes 3.8 s).
