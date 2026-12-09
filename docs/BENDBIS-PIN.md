@@ -47,3 +47,22 @@ So the pin is not yet "nothing lost": runs (`bend FILE`) are far slower,
 the three biggest checks are 1.15-1.32 times slower, and emitting C is
 about 7 times slower than 2.0.39 (TrainDense.bend -o X.c: 65.8 s against
 9.2 s; upstream 0e2f38f7 takes 3.8 s).
+
+## 2026-12-09: lanes, measured one file at a time
+
+The user, 12-08: "Improve bendbis until it is strictly dominant in all
+pertaining to ana"; the pin sends a lane to bendbis only once bendbis
+dominates it (the same answers, faster, no higher memory peak). Measured on
+olimpo one process at a time, interleaved with 2.0.39 (bendbis e2ac63e):
+
+| lane | bend 2.0.39 | bendbis | the pin sends it to |
+|---|---|---|---|
+| --check-only, the 264 files | sum 212.0 s | sum 223.1 s: faster on 167, slower on 97 (SimDrive 1.50x, chain 1.37x, CorpusV2 1.24x); every output the same; memory lower on all 264 | 2.0.39 |
+| --verdict | 0.33 s (Kern.bend) | none yet | 2.0.39 |
+| -o X.c, TrainDense.bend | 9.0 s, 651 MB | 46.4 s, 1,188 MB (C: 0e2f38f7's) | 2.0.39 |
+| `bend tests/train.bend` | 2.74 s | no output in 7,200 s (interpreted) | 2.0.39 |
+
+The table above (2026-12-08) measured checks under 12-way contention,
+where bun slows more than bendbis; file by file, alone, it is this one.
+bendbis's array type (Arr, its laws proven) is tested against ana's ops in
+bend/tests/arrstore.bend; ana does not use it yet.
