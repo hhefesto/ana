@@ -22,7 +22,14 @@ What that `bend` runs: bendbis for `--check-only`, `-o X.c`, `-o BIN` and
 runs, upstream 0e2f38f7's for -o, the commit bendbis's C emitter ports);
 `--verdict` goes to bend 2.0.39 itself (bendbis has no verdict yet).
 
-**Status.** Evaluated (`nix eval` of bend-train-dense with the override),
+**Status.** Built with nix on olimpo (`nix build .#ana-pin --max-jobs 4
+--cores 2` in the bendbis tree, 0f5dfb7). Its `bend`: Everything.bend
+--check-only as 2.0.39 byte for byte, Dense/Kern.bend --verdict ALL PROOFS
+CHECK, and TrainDense.bend -o BIN a trainer whose dense-identity run (6
+steps, AdamW and Muon) writes 2.0.39's checkpoints and logs byte for byte.
+Not run: `nix flake check` with the override (its builds would run bendbis
+on all 16 cores, past the thread budget olimpo has for this work).
+Earlier, evaluated (`nix eval` of bend-train-dense with the override),
 not built with nix: building bendbis is clang -O3 on a 44 MB C file, which
 waits on the user's OK for olimpo's memory. The same wrapper over a local
 build of the same tree (bendbis d610031) gave, on olimpo:
