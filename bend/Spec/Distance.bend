@@ -362,6 +362,22 @@ law count.ce_law:
 def count.ce_law(q, x):
   {==}
 
+# The costs and their laws as named defs, for the checks below to pass as
+# template arguments. The proof kernel behind `--verdict` gives a template
+# argument written as a lambda no type ("an application with no known
+# head type"); a named def has one. Each is its lambda, q => x => ce(q, x).
+def flip.cost(q: Bool, x: Bool) -> Bool:
+  flip.ce(q, x)
+
+def flip.cost_law(+q: Bool, +x: Bool) -> {Bool.not(Ar.weight(~Bool, ~Bool, ~Bool, ~Ar.flip(), q, x)) == flip.cost(q, x) : Bool}:
+  flip.ce_law(q, x)
+
+def count.cost(q: Nat, x: Nat) -> Bool:
+  count.ce(q, x)
+
+def count.cost_law(+q: Nat, +x: Nat) -> {nz(Ar.weight(~Nat, ~Nat, ~Nat, ~Ar.count(), q, x)) == count.cost(q, x) : Bool}:
+  count.ce_law(q, x)
+
 law check.distance:
   for +b: Bool
   for +bs: List<&2, Bool>
@@ -374,35 +390,35 @@ law check.distance:
   for +rest: List<&2, Nat>
   for +m2: List<&2, Bool>
   {Bool.not(Ar.pathWeight(~Bool, ~Bool, ~Bool, ~Al.Bool.semiring(), ~Ar.flip(), bs, b))
-      == lossAlong(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~(q => x => flip.ce(q, x)), bs, b) : Bool}
+      == lossAlong(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~flip.cost, bs, b) : Bool}
   & {Bool.not(Ar.pathWeight(~Bool, ~Bool, ~Bool, ~Al.Bool.semiring(), ~Ar.flip(), List.append(&2, Bool, bs, cs), b))
       == Bool.or(Bool.not(Ar.pathWeight(~Bool, ~Bool, ~Bool, ~Al.Bool.semiring(), ~Ar.flip(), bs, b)),
                  Bool.not(Ar.pathWeight(~Bool, ~Bool, ~Bool, ~Al.Bool.semiring(), ~Ar.flip(), cs, Ar.run(~Bool, ~Bool, ~Bool, ~Ar.flip(), bs, b)))) : Bool}
   & {nz(Bd.prefixHom(~Nat, ~Nat, ~Nat, ~Al.Nat.semiring(), ~Ar.count(), q, xs, xs, Bd.identityPrefix(Nat, xs))) == False{} : Bool}
-  & {windowLoss(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Bool.monoid(), ~Ar.count(), ~(q => x => count.ce(q, x)), x0 <> xs, q)
+  & {windowLoss(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Bool.monoid(), ~Ar.count(), ~count.cost, x0 <> xs, q)
       == nz(Bd.prefixHom(~Nat, ~Nat, ~Nat, ~Al.Nat.semiring(), ~Ar.count(), Ar.run(~Nat, ~Nat, ~Nat, ~Ar.count(), [x0], q), [x0], x0 <> xs, firstPrefix(Nat, x0, xs))) : Bool}
-  & {maskedLoss(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Bool.monoid(), ~Ar.count(), ~(q => x => count.ce(q, x)), List.append(&2, Nat, ps, List.append(&2, Nat, ks, rest)),
+  & {maskedLoss(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Bool.monoid(), ~Ar.count(), ~count.cost, List.append(&2, Nat, ps, List.append(&2, Nat, ks, rest)),
                 List.append(&2, Bool, given(Nat, ps), List.append(&2, Bool, kept(Nat, ks), m2)), q)
       == Bool.or(nz(Ar.pathWeight(~Nat, ~Nat, ~Nat, ~Al.Nat.semiring(), ~Ar.count(), ks, Ar.run(~Nat, ~Nat, ~Nat, ~Ar.count(), ps, q))),
-                 maskedLoss(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Bool.monoid(), ~Ar.count(), ~(q => x => count.ce(q, x)), rest, m2, Ar.run(~Nat, ~Nat, ~Nat, ~Ar.count(), List.append(&2, Nat, ps, ks), q))) : Bool}
-  & {maskedLoss(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Bool.monoid(), ~Ar.count(), ~(q => x => count.ce(q, x)), List.append(&2, Nat, ps, ks), List.append(&2, Bool, given(Nat, ps), kept(Nat, ks)), q)
+                 maskedLoss(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Bool.monoid(), ~Ar.count(), ~count.cost, rest, m2, Ar.run(~Nat, ~Nat, ~Nat, ~Ar.count(), List.append(&2, Nat, ps, ks), q))) : Bool}
+  & {maskedLoss(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Bool.monoid(), ~Ar.count(), ~count.cost, List.append(&2, Nat, ps, ks), List.append(&2, Bool, given(Nat, ps), kept(Nat, ks)), q)
       == nz(Ar.pathWeight(~Nat, ~Nat, ~Nat, ~Al.Nat.semiring(), ~Ar.count(), ks, Ar.run(~Nat, ~Nat, ~Nat, ~Ar.count(), ps, q))) : Bool}
 
 def check.distance(b, bs, cs, q, x0, xs, ps, ks, rest, m2):
-  (log_path(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.semiring(), ~Al.Bool.monoid(), ~Ar.flip(), ~notLog(), ~(q => x => flip.ce(q, x)), ~(q => x => flip.ce_law(q, x)), bs, b),
+  (log_path(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.semiring(), ~Al.Bool.monoid(), ~Ar.flip(), ~notLog(), ~flip.cost, ~flip.cost_law, bs, b),
    cost_composition(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.semiring(), ~Al.Bool.monoid(), ~Ar.flip(), ~notLog(), b, bs, cs),
    cost_identity(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Nat.semiring(), ~Al.Bool.monoid(), ~Ar.count(), ~nzLog(), q, xs),
-   window_is_distance(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Nat.semiring(), ~Al.Bool.monoid(), ~Ar.count(), ~nzLog(), ~(q => x => count.ce(q, x)), ~(q => x => count.ce_law(q, x)), q, x0, xs),
-   masked_runs(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Nat.semiring(), ~Al.Bool.monoid(), ~Ar.count(), ~nzLog(), ~(q => x => count.ce(q, x)), ~(q => x => count.ce_law(q, x)), ps, ks, rest, m2, q),
-   prompt_is_distance(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Nat.semiring(), ~Al.Bool.monoid(), ~Ar.count(), ~nzLog(), ~(q => x => count.ce(q, x)), ~(q => x => count.ce_law(q, x)), ps, ks, q))
+   window_is_distance(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Nat.semiring(), ~Al.Bool.monoid(), ~Ar.count(), ~nzLog(), ~count.cost, ~count.cost_law, q, x0, xs),
+   masked_runs(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Nat.semiring(), ~Al.Bool.monoid(), ~Ar.count(), ~nzLog(), ~count.cost, ~count.cost_law, ps, ks, rest, m2, q),
+   prompt_is_distance(~Nat, ~Nat, ~Nat, ~Bool, ~Al.Nat.semiring(), ~Al.Bool.monoid(), ~Ar.count(), ~nzLog(), ~count.cost, ~count.cost_law, ps, ks, q))
 
 law check.loss_append:
   for +bs: List<&2, Bool>
   for +cs: List<&2, Bool>
   for +b: Bool
-  {lossAlong(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~(q => x => flip.ce(q, x)), List.append(&2, Bool, bs, cs), b)
-    == Bool.or(lossAlong(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~(q => x => flip.ce(q, x)), bs, b),
-               lossAlong(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~(q => x => flip.ce(q, x)), cs, Ar.run(~Bool, ~Bool, ~Bool, ~Ar.flip(), bs, b))) : Bool}
+  {lossAlong(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~flip.cost, List.append(&2, Bool, bs, cs), b)
+    == Bool.or(lossAlong(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~flip.cost, bs, b),
+               lossAlong(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~flip.cost, cs, Ar.run(~Bool, ~Bool, ~Bool, ~Ar.flip(), bs, b))) : Bool}
 
 def check.loss_append(bs, cs, b):
-  loss_append(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~(q => x => flip.ce(q, x)), bs, cs, b)
+  loss_append(~Bool, ~Bool, ~Bool, ~Bool, ~Al.Bool.monoid(), ~Ar.flip(), ~flip.cost, bs, cs, b)

@@ -351,12 +351,17 @@
           # every specification law and every implementation module it is
           # stated over type-checks and is proven: the compiler's verdict is
           # its exit status (1 on SOME PROOFS FAIL or a type error);
-          # --check-only gives the verdict even if Everything.bend had a main
-          bend-spec = pkgs.runCommand "bend-spec" { nativeBuildInputs = [ (bendFor pkgs) ]; } ''
+          # --check-only gives the verdict even if Everything.bend had a main.
+          # Then the proof kernel (BendTT) rechecks the same book (2026-12-09,
+          # the user on --verdict failing where the checker passed: "Why. Fix
+          # this"): Spec/Models.bend gives it a model for each template def.
+          bend-spec = pkgs.runCommand "bend-spec" { nativeBuildInputs = [ (bendVerdictFor pkgs) ]; } ''
             export HOME=$TMPDIR
             cp -r ${bendSrc}/bend src
             chmod -R u+w src
             bend --check-only src/Everything.bend
+            bend src/Everything.bend --verdict | tee verdict.out
+            grep -qx 'ALL PROOFS CHECK' verdict.out
             touch $out
           '';
           # the self-contained unit tests, against known answers: each test,

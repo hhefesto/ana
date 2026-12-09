@@ -19,13 +19,17 @@ def residual(-A: Data, -W: Type, L: Language(A, W), +prefix: List<&2, A>) -> Lan
 def delta(-A: Data, -W: Type, L: Language(A, W), +x: A) -> Language(A, W):
   s => L(x <> s)
 
-# advance along a word, one residual per token
+# advance along a word, one residual per token. The residual is passed
+# as s => delta(L, x)(s), not as delta(L, x): the proof kernel behind
+# `--verdict` has no eta rule and unfolds a call only when it is fully
+# applied, so it could not see delta(L, x) equal to the lambda that a
+# proof's erased argument becomes.
 def advance(-A: Data, -W: Type, xs: List<&2, A>, L: Language(A, W)) -> Language(A, W):
   match xs:
     case Nil{}:
       L
     case x <> t:
-      advance(A, W, t, delta(A, W, L, x))
+      advance(A, W, t, s => delta(A, W, L, x)(s))
 
 def scoreByFold(-A: Data, -W: Type, L: Language(A, W), xs: List<&2, A>) -> W:
   nu(A, W, advance(A, W, xs, L))

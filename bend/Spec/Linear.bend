@@ -35,14 +35,17 @@ def stepGLA(~C: Data, ~R: Al.Semiring<C>, ~A: Data, ~gate: @+t:A -> @+i:Nat -> C
             +t: A, S: Matrix(C)) -> Matrix(C):
   i => j => stepAt(~C, ~R, ~A, ~gate, ~key, ~val, t, S, i, j)
 
-# the recurrent form: one step per token
+# the recurrent form: one step per token. The stepped state is passed as
+# i => j => stepGLA(t, S)(i, j), not as stepGLA(t, S): the proof kernel
+# behind `--verdict` has no eta rule and unfolds a call only when it is
+# fully applied (as Weighted.advance).
 def runGLA(~C: Data, ~R: Al.Semiring<C>, ~A: Data, ~gate: @+t:A -> @+i:Nat -> C, ~key: @+t:A -> @+i:Nat -> C, ~val: @+t:A -> @+i:Nat -> C,
            +ts: List<&2, A>, S: Matrix(C)) -> Matrix(C):
   match ts:
     case Nil{}:
       S
     case +t <> +rest:
-      runGLA(~C, ~R, ~A, ~gate, ~key, ~val, rest, stepGLA(~C, ~R, ~A, ~gate, ~key, ~val, t, S))
+      runGLA(~C, ~R, ~A, ~gate, ~key, ~val, rest, i => j => stepGLA(~C, ~R, ~A, ~gate, ~key, ~val, t, S)(i, j))
 
 # one entry of the recurrence
 def entry(~C: Data, ~R: Al.Semiring<C>, ~A: Data, ~gate: @+t:A -> @+i:Nat -> C, ~key: @+t:A -> @+i:Nat -> C, ~val: @+t:A -> @+i:Nat -> C,

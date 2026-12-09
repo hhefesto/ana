@@ -69,3 +69,4 @@ import ./Dense/Kern.bend as DKern
 import ./Dense/Batch.bend as DBatch
 import ./Dense/Zero.bend as DZero
 import ./Dense/Small.bend as DSmall
+import ./Spec/Models.bend as SModels
