@@ -1338,11 +1338,221 @@ def acb.ensure(+host: String, +port: String, +ck: String, +d: String, r: Maybe<&
     +t : Lc.LclOut <- acb.ssh(b, 60, "tail -n 1 " ++ acb.q(acb.at(c, d ++ ".log")))
     acb.log("act round " ++ d ++ ": " ++ acb.count.show(m2) ++ " bend-corpus-v2 processes; " ++ d ++ ".log: " ++ S.str(S.chomp(Lc.lcl.out(t))))
 
+# E5 on a rented box ----------------------------------------------------------------------------
+#
+# (2026-12-09, the user: "Rent once more, at most 30 min, with nix and the
+# checkers on the box, to time E5 end to end".)  setup's parts E5 needs and no
+# other, the slow ones side by side, since the box's minutes are few:
+#
+#   bend-ops act e5setup HOST PORT
+#       nix on the box; then three at once: (t) E5's tools by `nix copy -s`
+#       (E5_GCROOTS' targets: the deploy that runs agent-eval and the Haskell
+#       checker's ghc), linked there, then elan's toolchain and Mathlib's
+#       build from its cache, `lake exe cache get` under prlimit
+#       --nofile=65536 (run 4's box stopped at its limit of 1,024); (m)
+#       Mathlib's source (t's lake waits for it); (d) the tracked files, every
+#       held-out record, the evaluation's prompts and the source trees of the
+#       units EVALSET (run/v2/evalset/prompts-both.nul) asks about.
+#   bend-ops act e5dry OUT
+#       (d)'s trees into OUT/trees.txt and their size: nothing sent.
+#
+# E5_GCROOTS: links in the workspace (default run/e5/gcroot-deploy, a build of
+# this tree's deploy, and run/check-cache/ghc-harness); the first is the
+# deploy, whose closure gives elan.  Every name here starts with `acb.e5.`.
+
+def acb.e5.gcroots() -> IO(List<&2, String>):
+  do IO<List<&2, String>>:
+    +g : String <- acb.or("E5_GCROOTS", "run/e5/gcroot-deploy run/check-cache/ghc-harness")
+    return acb.strs(Lc.lcl.words(S.b(g)))
+
+def acb.e5.evalset() -> IO(String):
+  acb.or("EVALSET", "run/v2/evalset/prompts-both.nul")
+
+# the units EVALSET asks about (its ids less their shape)
+def acb.e5.units(+c: AcbCx) -> IO(List<&2, List<&2, U32>>):
+  do IO<List<&2, List<&2, U32>>>:
+    +es : String <- acb.e5.evalset()
+    +a : List<&2, List<&2, U32>> <- acb.u.files([acb.at(c, es)], True{}, (True{}, Nil{}))
+    return acb.sort.u(a)
+
+# the run/code-sources* directory names
+def acb.e5.roots(es: List<&2, List<&2, U32>>) -> List<&2, List<&2, U32>>:
+  match es:
+    case Nil{}:
+      Nil{}
+    case +e <> t:
+      +rest = acb.e5.roots(t)
+      Bool.pick(List<&2, List<&2, U32>>, S.prefix(e, S.b("code-sources")), e <> rest, rest)
+
+# run/ROOT/curated/R for each root
+def acb.e5.cands(rs: List<&2, List<&2, U32>>, +r: List<&2, U32>) -> List<&2, List<&2, U32>>:
+  match rs:
+    case Nil{}:
+      Nil{}
+    case +x <> t:
+      List.concat(&2, U32, [S.b("run/"), x, S.b("/curated/"), r]) <> acb.e5.cands(t, r)
+
+def acb.e5.cur.one(m: Maybe<&2, List<&2, U32>>, +rs: List<&2, List<&2, U32>>, rest: List<&2, List<&2, U32>>) -> List<&2, List<&2, U32>>:
+  match m:
+    case Some{+r}:
+      List.append(&2, List<&2, U32>, acb.e5.cands(rs, r), rest)
+    case None{}:
+      rest
+
+# every root's namesake of each run/code-sources/curated/R among ds
+def acb.e5.cur(ds: List<&2, List<&2, U32>>, +rs: List<&2, List<&2, U32>>) -> List<&2, List<&2, U32>>:
+  match ds:
+    case Nil{}:
+      Nil{}
+    case +d <> t:
+      acb.e5.cur.one(acb.strip(d, "run/code-sources/curated/"), rs, acb.e5.cur(t, rs))
+
+# those of ps (workspace paths) that exist
+def acb.e5.there(+c: AcbCx, ps: List<&2, List<&2, U32>>) -> IO(List<&2, List<&2, U32>>):
+  match ps:
+    case Nil{}:
+      IO.pure(List<&2, List<&2, U32>>, Nil{})
+    case +p <> t:
+      do IO<List<&2, List<&2, U32>>>:
+        ok : Bool <- S.exists(acb.at(c, S.str(p)))
+        +rest : List<&2, List<&2, U32>> <- acb.e5.there(c, t)
+        return Bool.pick(List<&2, List<&2, U32>>, ok, p <> rest, rest)
+
+# trees(), with the units' own: and curated: repositories instead of the whole
+# directories, and each curated repository's namesakes under every
+# run/code-sources*/curated: Eval.bend's ev.bend.src takes a Bend unit's tree
+# from the first of those holding its file (run 4's box, 2026-10-15: without
+# them each curated Bend task named ~/src and its check was skipped)
+def acb.e5.trees.of(+c: AcbCx, +us: List<&2, List<&2, U32>>) -> IO(List<&2, List<&2, U32>>):
+  do IO<List<&2, List<&2, U32>>>:
+    +lib : List<&2, U32> <- S.read(acb.at(c, "run/check-cache/agda/libraries"))
+    +src : List<&2, List<&2, U32>> <- acb.ls(acb.at(c, "run/check-cache/hs/src"))
+    +tars : List<&2, List<&2, U32>> <- acb.ls(acb.at(c, "run/code-sources/tarballs"))
+    +runs : List<&2, List<&2, U32>> <- acb.ls(acb.at(c, "run"))
+    +ns : List<&2, List<&2, U32>> = acb.sort.u(acb.collect(us, 1n))
+    +hk : List<&2, List<&2, U32>> = acb.tr.hk(ns, acb.idx.of(src, False{}), acb.idx.of(tars, True{}))
+    # a Bend unit's curated: repository need not be under run/code-sources/curated
+    # (it is under run/code-sources-bend-new3/curated): only those there, else
+    # rsync stops on the missing ones (the box of 2026-12-09)
+    +oc : List<&2, List<&2, U32>> <- acb.e5.there(c, acb.sort.u(acb.collect(us, 2n)))
+    +lk : List<&2, List<&2, U32>> <- acb.links(c, oc)
+    +cur : List<&2, List<&2, U32>> <- acb.e5.there(c, acb.e5.cur(oc, acb.e5.roots(Lc.lcl.sort(runs))))
+    +fixed : List<&2, List<&2, U32>> = [S.b("run/check-cache/agda"), S.b("run/check-cache/hs/hi"), S.b("run/check-cache/hs/info")]
+    return acb.sort.u(List.concat(&2, List<&2, U32>, [acb.collect(us, 0n), acb.tr.agda(lib, acb.ws(c)), fixed, hk, oc, lk, cur]))
+
+def acb.e5.trees(+c: AcbCx, +tmp: String) -> IO(List<&2, List<&2, U32>>):
+  do IO<List<&2, List<&2, U32>>>:
+    +us : List<&2, List<&2, U32>> <- acb.e5.units(c)
+    acb.log(Nat.show(List.length(&2, List<&2, U32>, us)) ++ " units in the evaluation's prompts")
+    +ts : List<&2, List<&2, U32>> <- acb.e5.trees.of(c, us)
+    S.write(tmp ++ "/trees.txt", acb.unlines(ts))
+    acb.trees.say(c, ts)
+    return ts
+
+def acb.e5.dry(+out: String) -> IO(Unit):
+  do IO<Unit>:
+    +c : AcbCx <- acb.cx()
+    S.mkdir(out)
+    ts : List<&2, List<&2, U32>> <- acb.e5.trees(c, out)
+    return Unit{}
+
+# the tracked files, less those the worktree deleted (git still lists them, and
+# rsync stopped on them: the box of 2026-12-09, run/v9/col10fix)
+def acb.e5.tracked(+c: AcbCx, +b: Rm.RmtBox, +tmp: String) -> IO(Unit):
+  do IO<Unit>:
+    acb.log("tracked files")
+    +g : Lc.LclOut <- acb.run(600, "git", ["-C", acb.ws(c), "ls-files", "-z"])
+    acb.run.ok(g, "git ls-files")
+    S.write(tmp ++ "/tracked.nul", Lc.lcl.out(g))
+    acb.send(b, ["--ignore-missing-args", "--from0", "--files-from=" ++ tmp ++ "/tracked.nul"], [acb.ws(c) ++ "/"], acb.to(b, acb.ws(c) ++ "/"))
+
+# (d): tracked files, held-out records, the prompts, the trees
+def acb.e5.data(+c: AcbCx, +b: Rm.RmtBox, +tmp: String) -> IO(Unit):
+  do IO<Unit>:
+    acb.e5.tracked(c, b, tmp)
+    acb.log("held-out records and the evaluation's prompts")
+    +ho : List<&2, String> <- acb.glob(acb.at(c, "run/v2/results"), "", ".holdout.nul")
+    acb.send(b, Nil{}, ho, acb.to(b, acb.at(c, "run/v2/results") ++ "/"))
+    acb.send(b, ["-R"], [acb.ws(c) ++ "/./run/v2/evalset"], acb.to(b, acb.ws(c) ++ "/"))
+    acb.log("source trees")
+    ts : List<&2, List<&2, U32>> <- acb.e5.trees(c, tmp)
+    # -z: olimpo's upload (3-7 MB/s) is the slow part, and sources compress;
+    # a checker reads no .git
+    acb.send(b, ["-r", "-z", "--exclude=.git", "--files-from=" ++ tmp ++ "/trees.txt"], [acb.ws(c) ++ "/"], acb.to(b, acb.ws(c) ++ "/"))
+    acb.log("data sent")
+
+# (m): Mathlib's source, without its build
+def acb.e5.mathlib(+c: AcbCx, +b: Rm.RmtBox) -> IO(Unit):
+  do IO<Unit>:
+    acb.log("Mathlib's source")
+    acb.send(b, ["-z", "--exclude=.lake"], [acb.at(c, "run/harness/mathlib4")], acb.to(b, acb.at(c, "run/harness") ++ "/"))
+    acb.log("Mathlib's source sent")
+
+# the first `-elan-[0-9]` path of the deploy's closure
+def acb.e5.elan(+dep: String) -> IO(String):
+  do IO<String>:
+    +o : Lc.LclOut <- acb.run(600, "nix", ["path-info", "-r", dep])
+    acb.run.ok(o, "nix path-info")
+    acb.elan.got(acb.elan.of(S.split.lines(Lc.lcl.out(o))))
+
+def acb.e5.lake.get(ok: Bool, +c: AcbCx, +b: Rm.RmtBox, +elan: String, +o1: Lc.LclOut) -> IO(Unit):
+  match ok:
+    case False{}:
+      acb.lake.fin(False{}, acb.text(o1))
+    case True{}:
+      do IO<Unit>:
+        +o2 : Lc.LclOut <- acb.ssh(b, 7200, acb.rw.path(c, acb.at(c, "run/harness/mathlib4"), elan ++ "/bin:", Nil{}, "prlimit",
+          ["--nofile=65536", "--", "lake", "exe", "cache", "get"]))
+        acb.lake.fin(Lc.lcl.ok(o2), List.append(&2, U32, acb.text(o1), acb.text(o2)))
+
+# elan's toolchain and Mathlib's build, once Mathlib's source is there
+def acb.e5.lake(+c: AcbCx, +b: Rm.RmtBox, +dep: String) -> IO(Unit):
+  do IO<Unit>:
+    +elan : String <- acb.e5.elan(dep)
+    +tc : List<&2, U32> <- S.read(acb.at(c, "run/harness/mathlib4/lean-toolchain"))
+    acb.log("elan's toolchain " ++ S.str(S.chomp(tc)) ++ ", then Mathlib's build from its cache")
+    +o1 : Lc.LclOut <- acb.ssh(b, 7200, acb.rw.path(c, acb.at(c, "run/harness/mathlib4"), elan ++ "/bin:", Nil{}, "elan",
+      List.append(&2, String, ["toolchain", "install"], acb.strs(Lc.lcl.words(tc)))))
+    acb.e5.lake.get(acb.elan.ok(o1), c, b, elan, o1)
+    acb.log("Mathlib built")
+
+# (t): the tools, linked; the deploy answers; then (m) awaited and the lake
+def acb.e5.tools(+c: AcbCx, +b: Rm.RmtBox, +gs: List<&2, String>, +m: Chan(Unit)) -> IO(Unit):
+  do IO<Unit>:
+    +ps : List<&2, String> <- acb.readlinks(gs, c)
+    acb.nix.copy(c, b, ps)
+    acb.ln.box(gs, ps, c, b)
+    +dep : String = Maybe.default(&2, String, List.head(&2, String, ps), "")
+    +d : Lc.LclOut <- acb.ssh(b, 120, acb.rw(c, Nil{}, dep ++ "/bin/deploy", Nil{}) ++ " 2>&1")
+    IO.print(S.str(S.lines.first(Lc.lcl.out(d))))
+    acb.log("tools there")
+    u : Unit <- IO.join(Unit, m)
+    acb.e5.lake(c, b, dep)
+
+def acb.e5.setup(+host: String, +port: String) -> IO(Unit):
+  do IO<Unit>:
+    +t0 : Nat <- Ck.ck.wall()
+    +c : AcbCx <- acb.cx()
+    +b : Rm.RmtBox <- Rm.rmt.box(host, port)
+    +tmp : String <- S.mktemp()
+    acb.box.nix(c, b)
+    +gs : List<&2, String> <- acb.e5.gcroots()
+    acb.mkdirs(b, [acb.at(c, "run/v2/results"), acb.at(c, "run/v2/evalset"), acb.at(c, "run/e5"), acb.at(c, "run/harness"),
+      acb.at(c, "run/check-cache/hs"), acb.home(c)])
+    m : Chan(Unit) <- IO.fork(Unit, acb.e5.mathlib(c, b))
+    d : Chan(Unit) <- IO.fork(Unit, acb.e5.data(c, b, tmp))
+    acb.e5.tools(c, b, gs, m)
+    u : Unit <- IO.join(Unit, d)
+    S.rm(tmp)
+    +t1 : Nat <- Ck.ck.wall()
+    acb.log("e5 setup done in " ++ Nat.show(Nat.div(Nat.sub(t1, t0), 1000n)) ++ " s")
+
 # Main -------------------------------------------------------------------------------------------
 
 def acb.usage() -> String:
   "usage: bend-ops act setup HOST PORT | ckpt HOST PORT CKPT | check HOST PORT CKPT | start HOST PORT CKPT DIR\n"
     ++ "       bend-ops act pull HOST PORT DIR | ensure HOST PORT CKPT DIR [RESUME] | --dry-run OUT | procs NPROC [CPU_MAX]\n"
+    ++ "       bend-ops act e5setup HOST PORT | e5dry OUT\n"
     ++ "  (bend/Box/Act.bend: ACT_WS, ACT_HOME, ACT_BOX_BIN, ACT_DEPLOY, ACT_EPISODE, ACTSET, PROCS, THREADS, ACT_LOG)"
 
 def acb.go(xs: List<&2, String>) -> IO(Unit):
@@ -1363,6 +1573,10 @@ def acb.go(xs: List<&2, String>) -> IO(Unit):
       acb.ensure(h, p, ck, d, Some{r})
     case "--dry-run" <> +out <> Nil{}:
       acb.dry(out)
+    case "e5setup" <> +h <> +p <> Nil{}:
+      acb.e5.setup(h, p)
+    case "e5dry" <> +out <> Nil{}:
+      acb.e5.dry(out)
     case "filter" <> +u <> +s <> +o <> Nil{}:
       acb.filter(u, s, o)
     case "procs" <> +n <> Nil{}:

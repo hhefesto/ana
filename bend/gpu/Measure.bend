@@ -288,6 +288,71 @@ def ms.on.box(+b: Rm.RmtBox, +c: MsCfg) -> IO(Unit):
     p4 : Bool <- ms.pull(b, "ana/e1", ms.out(c))
     IO.pure(Unit, Unit{})
 
+# E5 (E5=1; 2026-12-09, the user: "Rent once more, at most 30 min, with nix and
+# the checkers on the box, to time E5 end to end"). Two things at once: here,
+# `deploy ops act e5setup` (bend/Box/Act.bend: nix, the deploy and the
+# checkers, the records, the trees, Mathlib's build; its log OUT/e5setup.log);
+# on the box, IN pushed (gen-gpu.c, measure.sh, the checkpoint, the
+# tokenizer), clang 19 and gen-gpu built. Then measure.sh's e5 stage runs E5
+# (agent-eval, the decoder gen-gpu on the GPU) until MINUTES less E5_MARGIN
+# (300) s after the box ran, so that what it wrote is pulled, ended or not,
+# before the timer destroys the box.
+
+def ms.e5.after(ok: Bool, +b: Rm.RmtBox, +c: MsCfg, +procs: String, +secs: U32) -> IO(Unit):
+  match ok:
+    case False{}:
+      ms.say("E5 setup or the build failed: E5 does not run")
+    case True{}:
+      do IO<Unit>:
+        e : Bool <- ms.stage(b, secs, "bash ana/measure.sh e5 gpu " ++ procs)
+        IO.pure(Unit, Unit{})
+
+def ms.e5.say(+o: Lc.LclOut) -> IO(Bool):
+  do IO<Bool>:
+    IO.print(S.str(Lc.lcl.out(o)))
+    IO.print(S.str(Lc.lcl.err(o)))
+    ms.say("e5setup: exit " ++ U32.show(Lc.lcl.status(o)))
+    return Lc.lcl.ok(o)
+
+def ms.on.box.e5(+b: Rm.RmtBox, +c: MsCfg, +host: String, +port: String) -> IO(Unit):
+  do IO<Unit>:
+    +dep : String <- S.env("E5_DEPLOY", "/home/hhefesto/src/ana/run/e5/gcroot-deploy/bin/deploy")
+    +procs : String <- S.env("E5_PROCS", "4")
+    +mins : Nat <- S.env.nat("MINUTES", 55n)
+    +margin : Nat <- S.env.nat("E5_MARGIN", 300n)
+    +t0 : Nat <- IO.now()
+    u0 : Bool <- ms.stage(b, 120, "true")
+    u1 : Bool <- ms.stage(b, 600, "apt-get update -qq")
+    u2 : Bool <- ms.stage(b, 900, "env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rsync wget gnupg lsb-release software-properties-common")
+    u3 : Bool <- ms.stage(b, 60, "mkdir -p ana/weights ana/out")
+    ms.say("e5setup from here, its log " ++ ms.out(c) ++ "/e5setup.log")
+    s : Chan(Lc.LclOut) <- IO.fork(Lc.LclOut, Lc.lcl.run(3600, "env", ["ACT_LOG=" ++ ms.out(c) ++ "/e5setup.log", dep, "ops", "act", "e5setup", host, port]))
+    ok : Bool <- ms.push(b, ms.inp(c), "ana/")
+    u4 : Bool <- ms.stage(b, 1200, "bash ana/measure.sh setup")
+    k : Bool <- ms.stage(b, 900, "bash ana/measure.sh build1 gen-gpu")
+    +o : Lc.LclOut <- IO.join(Lc.LclOut, s)
+    e : Bool <- ms.e5.say(o)
+    +t1 : Nat <- IO.now()
+    +left : Nat = Nat.sub(Nat.sub(Nat.mul(mins, 60n), margin), Nat.div(Nat.sub(t1, t0), 1000n))
+    ms.say("E5 gets " ++ Nat.show(left) ++ " s")
+    ms.e5.after(Bool.and(e, Bool.and(ok, Bool.and(u4, k))), b, c, procs, U32.from_nat(Nat.max(left, 60n)))
+    p1 : Bool <- ms.pull(b, "ana/*.log", ms.out(c))
+    p2 : Bool <- ms.pull(b, "ana/*.build", ms.out(c))
+    p3 : Bool <- ms.pull(b, "/home/hhefesto/src/ana/run/e5/gpu", ms.out(c))
+    IO.pure(Unit, Unit{})
+
+def ms.on.box.any(e5: Bool, +b: Rm.RmtBox, +c: MsCfg, +host: String, +port: String) -> IO(Unit):
+  match e5:
+    case True{}:
+      ms.on.box.e5(b, c, host, port)
+    case False{}:
+      ms.on.box(b, c)
+
+def ms.on(+b: Rm.RmtBox, +c: MsCfg, +host: String, +port: String) -> IO(Unit):
+  do IO<Unit>:
+    +e : String <- S.env("E5", "")
+    ms.on.box.any(String.eq(e, "1"), b, c, host, port)
+
 # Renting -----------------------------------------------------------------------------------
 
 def ms.run.up(m: Maybe<&2, MsAt>, +c: MsCfg, +inst: String) -> IO(Bool):
@@ -300,7 +365,7 @@ def ms.run.up(m: Maybe<&2, MsAt>, +c: MsCfg, +inst: String) -> IO(Bool):
       do IO<Bool>:
         ms.say("instance " ++ inst ++ " running: root@" ++ h ++ " port " ++ p)
         b : Rm.RmtBox <- Rm.rmt.box("root@" ++ h, p)
-        ms.on.box(b, c)
+        ms.on(b, c, "root@" ++ h, p)
         g : Bool <- ms.destroy(3n, c, inst)
         return True{}
 
@@ -352,7 +417,8 @@ def ms.try(os: List<&2, MsOffer>, +img: String, +c: MsCfg) -> IO(Unit):
     case +o <> rest:
       do IO<Unit>:
         ms.say("renting " ++ ms.offer.show(o))
-        +r : Lc.LclOut <- Vs.vst.run(ms.v(c), ["create", "instance", ms.offer.id(o), "--image", img, "--disk", "40", "--ssh", "--direct", "--raw"])
+        +disk : String <- S.env("DISK", "40")
+        +r : Lc.LclOut <- Vs.vst.run(ms.v(c), ["create", "instance", ms.offer.id(o), "--image", img, "--disk", disk, "--ssh", "--direct", "--raw"])
         done : Bool <- ms.rented(ms.created(r), c)
         ms.next(done, ms.try(rest, img, c))
 
@@ -424,7 +490,7 @@ def ms.attach.go(+ws: List<&2, List<&2, U32>>, +c: MsCfg) -> IO(Unit):
   do IO<Unit>:
     ms.say("attached to instance " ++ inst ++ ": " ++ host ++ " port " ++ port)
     b : Rm.RmtBox <- Rm.rmt.box(host, port)
-    ms.on.box(b, c)
+    ms.on(b, c, host, port)
     g : Bool <- ms.destroy(3n, c, inst)
     IO.pure(Unit, Unit{})
 

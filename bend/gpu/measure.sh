@@ -19,6 +19,11 @@
 #   measure.sh e1 NAME PROCS    E1's generation on the GPU (gen-e1, GEN_BIN=gen-gpu): e1/NAME
 #   measure.sh bpb NAME WINDOWS NUMERICS
 #                               bits per byte of r9.ckpt on valid.corpus's first WINDOWS windows
+#   measure.sh build1 BIN       one binary (E5 needs gen-gpu only)
+#   measure.sh e5 NAME PROCS    E5 (2026-12-09, the user: "Rent once more, at most 30 min, with nix
+#                               and the checkers on the box, to time E5 end to end"): agent-eval
+#                               in the workspace `bend-ops act e5setup` made, the decoder gen-gpu
+#                               on the GPU: run/e5/NAME there, its log e5-NAME.log here
 set -u
 cd ~/ana || exit 1
 CU=/usr/local/cuda
@@ -47,6 +52,30 @@ case "${1:-}" in
     nvidia-smi --query-gpu=name,driver_version,memory.total,compute_cap --format=csv,noheader
     echo "cores $(nproc)"; free -g | sed -n 2p
     ! grep -L '^rc=0$' *.build | grep . ;;
+  build1)
+    ( $CC $2.c -lpthread -lm -o $2 -lcuda -lnvrtc > $2.build 2>&1; echo "rc=$?" >> $2.build )
+    tail -n 1 $2.build
+    nvidia-smi --query-gpu=name,driver_version,memory.total,compute_cap --format=csv,noheader
+    echo "cores $(nproc)"; free -g | sed -n 2p
+    grep -q '^rc=0$' $2.build ;;
+  e5)
+    # a run/e5/NAME already there is resumed (agent-eval skips its episodes):
+    # a retried stage (a dropped ssh) goes on rather than starting over
+    name=$2 ws=/home/hhefesto/src/ana
+    s0=$(date +%s%N)
+    # LANG: a UTF-8 locale, as olimpo's. Without one (the box of 2026-12-09)
+    # GHC wrote ` ' and * for its quotes and bullets, so 25 Haskell and Agda
+    # episodes read other checker output than on olimpo (each first differs
+    # inside an echo), and every Agda check broke at its first call (tool
+    # errors; likely, not proven, the same cause)
+    env -C $ws HOME=/home/hhefesto PATH=/usr/local/bin:$PATH LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+      AGENT_BIN=$PWD/gen-gpu BENDRTS="--gpu ${GENMEM:-3GB}" \
+      EVALSET=run/v2/evalset/prompts-both.nul AGENT_DEPLOY=$ws/run/e5/gcroot-deploy/bin/deploy \
+      TOKENS=160 AGENT_CALLS=4 PROCS=$3 THREADS=2 BEND_FT_THREADS=2 \
+      run/e5/gcroot-deploy/bin/deploy corpus-v2 agent-eval $PWD/r9.dec.ckpt run/e5/$name 2 > e5-$name.log 2>&1
+    echo "rc=$? wall_ms=$(( ($(date +%s%N) - s0) / 1000000 ))"
+    tail -n 3 e5-$name.log | cut -c1-200
+    cat $ws/run/e5/$name/report.txt ;;
   tests)
     for t in decode-gpu prefill-gpu; do
       echo "== $t"
